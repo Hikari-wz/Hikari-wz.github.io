@@ -202,6 +202,15 @@ try {
     const taskPage = await opened;
     await taskPage.waitForURL(taskCenterUrl);
     await taskPage.close();
+    await boundary.evaluate(() =>
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    assert.equal(await boundary.locator('[data-task-center] a[href]').count(), 0);
+    await Promise.all([
+      boundary.waitForEvent('load'),
+      boundary.evaluate(() =>
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))),
+    ]);
+    await taskLink(boundary).waitFor();
     await boundary.setViewportSize({ width: 1280, height: 800 });
     const desktopCards = await boundary.locator('.desk-grid section').evaluateAll(cards =>
       cards.map(card => card.getBoundingClientRect().left));

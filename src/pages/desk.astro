@@ -37,9 +37,12 @@ import '@/styles/sections.css';
   const link = card?.querySelector('a');
 
   if (cloudEnabled && card && link) {
-    client().auth.onAuthStateChange((_event, session) => {
+    const hideCard = () => {
       card.hidden = true;
       link.removeAttribute('href');
+    };
+    client().auth.onAuthStateChange((_event, session) => {
+      hideCard();
       const address = session?.user.app_metadata.desk_task_center_url;
       if (typeof address !== 'string') return;
 
@@ -51,6 +54,12 @@ import '@/styles/sections.css';
       } catch {
         // An invalid address leaves the entry hidden.
       }
+    });
+    window.addEventListener('pagehide', (event) => {
+      if (event.persisted) hideCard();
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) location.reload();
     });
   }
 </script>
