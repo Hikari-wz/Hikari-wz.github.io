@@ -19,11 +19,49 @@ import '@/styles/sections.css';
       <p>安排课内复习，记录阶段成果，查看每周投入与下一步。</p>
       <a class="button" href="/desk/academic/">打开学业中心</a>
     </section>
-    <section><Icon name="check" size={23} /><h2>每日待办</h2><p>规划中</p></section>
+    {import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' && (
+      <section class="task-center" data-task-center hidden>
+        <Icon name="check" size={23} />
+        <h2>待办中心</h2>
+        <p>自动识别 QQ 群通知，集中查看和管理待办。</p>
+        <a class="button" target="_blank" rel="noopener noreferrer">打开待办中心（新标签页）</a>
+      </section>
+    )}
   </div>
   {import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' && <p><a href="/desk/data/">数据中心 · 登录、迁移与备份</a></p>}
 </Site>
+<script>
+  import { cloudEnabled, client } from '@/features/desk/client.ts';
+
+  const card = document.querySelector<HTMLElement>('[data-task-center]');
+  const link = card?.querySelector('a');
+
+  if (cloudEnabled && card && link) {
+    client().auth.onAuthStateChange((_event, session) => {
+      card.hidden = true;
+      link.removeAttribute('href');
+      const address = session?.user.app_metadata.desk_task_center_url;
+      if (typeof address !== 'string') return;
+
+      try {
+        const url = new URL(address);
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return;
+        link.href = url.href;
+        card.hidden = false;
+      } catch {
+        // An invalid address leaves the entry hidden.
+      }
+    });
+  }
+</script>
 <style>
   h2 { font: 600 1.4rem var(--serif); }
   .button { margin-top: 1rem; }
+  .task-center { position: relative; }
+  .task-center .button::after { content: ''; position: absolute; inset: 0; }
+  .task-center .button:hover { filter: none; }
+  .task-center:hover, .task-center:focus-within { box-shadow: inset 0 0 0 1px var(--accent); }
+  @media (max-width: 560px) {
+    .desk-grid { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>
