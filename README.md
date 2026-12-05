@@ -180,6 +180,10 @@ GitHub Pages 公开发布应用静态资源。默认科目之外的记录保存�
 
 构建后运行 `npm run test:academic`。若要运行旧标签写入回归，先用合并基线 `11a9d1a` 在独立目录构建 Study，再把该构建的绝对 `dist` 路径传给 `ACADEMIC_LEGACY_DIST`。测试使用临时本地站点和全新 Chrome 存储环境，夹具为合成数据。给 `ACADEMIC_PRE_MOBILE_DIST` 传入 `ec8dbf2` 的构建目录，可从改版前的实际页面导出日期状态回归使用的 v2 备份。
 
+## 开发协作
+
+跨模型的任务分工、提交和审查见 [COLLABORATION.md](./COLLABORATION.md)。
+
 ## 交接
 
-当前分支的验证进度和恢复步骤见 [PROGRESS.md](./PROGRESS.md)。
+跨模型的任务交接以对应 Issue 或 PR 为准。首次上线前的验证和恢复记录见 [PROGRESS.md](./PROGRESS.md)。
