@@ -17,8 +17,8 @@ export const categories = { travel: '旅行', photography: '摄影', life: '生�
 export const topics = { cpp: 'C++ 与算法', math: '高等数学', languages: '英语与语言', computing: 'AI 与计算机' } as const;
 
 export const spaces = [
-  { name: '学习', en: 'Learn', note: '笔记、题解与知识整理', href: '/learn/', icon: 'book', color: 'sage' },
+  { name: '学习', en: 'Learn', note: '学习笔记与题解', href: '/learn/', icon: 'book', color: 'sage' },
   { name: '旅行', en: 'Travel', note: '旅途见闻与沿路风景', href: '/journal/category/travel/', icon: 'mountain', color: 'blue' },
-  { name: '创造', en: 'Lab', note: '独立项目与交互实验', href: '/lab/', icon: 'shapes', color: 'ochre' },
+  { name: '实验', en: 'Lab', note: '独立项目与交互实验', href: '/lab/', icon: 'shapes', color: 'ochre' },
   { name: '生活', en: 'Life', note: '日常片段与随想', href: '/journal/category/life/', icon: 'coffee', color: 'rose' }
 ] as const;

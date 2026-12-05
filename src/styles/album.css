@@ -1,8 +1,21 @@
 .album {
-  --green: light-dark(#284c42, #c1d5c8);
-  --wash: light-dark(#efefe6, #252f2a);
+  --green: #284c42;
+  --feature-wash: #e7ece6;
+  --wash: #efefe6;
   color: var(--ink);
   font: 1.08rem/1.95 var(--serif);
+}
+:root[data-theme="dark"] .album {
+  --green: #c1d5c8;
+  --feature-wash: #222e29;
+  --wash: #252f2a;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .album {
+    --green: #c1d5c8;
+    --feature-wash: #222e29;
+    --wash: #252f2a;
+  }
 }
 .album-cover {
   display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); align-items: center;
@@ -53,7 +66,7 @@
 .album .feature .plate, .album .portrait .plate { grid-column: 1; grid-row: 1 / 3; }
 .album .feature .story-heading, .album .portrait .story-heading { grid-column: 2; grid-row: 1; align-self: end; margin-bottom: 0; }
 .album .feature p, .album .portrait .story-body > p { grid-column: 2; grid-row: 2; align-self: start; }
-.album .feature { max-width: none; background: light-dark(#e7ece6,#222e29); padding: clamp(1.25rem,4vw,4rem); }
+.album .feature { max-width: none; background: var(--feature-wash); padding: clamp(1.25rem,4vw,4rem); }
 .album .portrait { max-width: 48rem; grid-template-columns: 1fr 1fr; }
 .album .route-plate { border-top: 1px solid var(--rule); }
 .album .itinerary { font: .98rem/1.7 var(--sans); }

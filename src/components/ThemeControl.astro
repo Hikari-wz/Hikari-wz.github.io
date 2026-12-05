@@ -18,6 +18,11 @@ import Icon from './Icon.astro';
   }
   reflect(document.documentElement.dataset.theme ?? null);
   control.hidden = false;
+  // Native selects can match :focus-visible even when opened with a pointer.
+  select.addEventListener('pointerdown', () => { control.dataset.pointerFocus = ''; });
+  const restoreFocusRing = () => { delete control.dataset.pointerFocus; };
+  select.addEventListener('keydown', restoreFocusRing);
+  select.addEventListener('blur', restoreFocusRing);
   select.addEventListener('change', () => {
     reflect(select.value);
     try { localStorage.setItem('hikari-theme', select.value); } catch { /* 本次页面仍然生效 */ }
