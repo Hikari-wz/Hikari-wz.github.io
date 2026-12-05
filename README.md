@@ -186,4 +186,4 @@ GitHub Pages 公开发布应用静态资源。默认科目之外的记录保存�
 
 ## 交接
 
-当前分支的验证进度和恢复步骤见 [PROGRESS.md](./PROGRESS.md)。
+跨模型的任务交接以对应 Issue 或 PR 为准。首次上线前的验证和恢复记录见 [PROGRESS.md](./PROGRESS.md)。
