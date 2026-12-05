@@ -17,8 +17,9 @@ const jwt = id => [Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString
   Buffer.from(JSON.stringify({sub:id,role:'authenticated',aud:'authenticated',exp:Math.floor(Date.now()/1000)+86400})).toString('base64url'),'test-signature'].join('.');
 const byUser=new Map([[userA,jwt(userA)],[userB,jwt(userB)]]);
 const tokens=new Map([...byUser].map(([id,token])=>[token,id]));
+const taskCenterUrl = 'https://task-center.example.test/';
 const user = id => ({id,aud:'authenticated',role:'authenticated',email:id===userA?'a@example.test':'b@example.test',
-  app_metadata:{provider:'email'},user_metadata:{},created_at:new Date().toISOString()});
+  app_metadata:{provider:'email', ...(id===userA ? {desk_task_center_url:taskCenterUrl} : {})},user_metadata:{},created_at:new Date().toISOString()});
 const mime={html:'text/html',js:'text/javascript',css:'text/css',png:'image/png',svg:'image/svg+xml',webmanifest:'application/manifest+json'};
 let failRead=false, loseResponse=false, commits=0;
 const files = new Map();
@@ -147,6 +148,12 @@ try {
     await page.getByLabel('密码',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'登录',exact:true}).click();
     try { await page.locator('[data-sync]').filter({hasText:'已同步'}).waitFor(); } catch (error) { console.log('LOGIN DEBUG',await page.locator('body').innerText(),errors); throw error; }
   }
+  const deskPath = '/desk/';
+  const taskLink = page => page.getByRole('link', { name: '打开待办中心（新标签页）', exact: true });
+  await a.goto(deskPath);
+  assert.equal(await taskLink(a).count(), 0);
+  assert.equal(await a.locator('[data-task-center] a[href]').count(), 0);
+  assert.ok(!(await readFile('dist-cloud/desk/index.html', 'utf8')).includes(taskCenterUrl));
   async function open(page,name) {await page.getByRole('navigation',{name:'学习工作台导航'}).getByRole('button',{name,exact:true}).click();}
   async function saveTimezone(page, timezone) {
     await page.getByLabel('时区（IANA）',{exact:true}).fill(timezone);
@@ -183,6 +190,33 @@ try {
     boundary.setDefaultTimeout(20000);
     await boundary.clock.setFixedTime(new Date('2026-11-29T16:30:00Z'));
     await login(boundary,'a@example.test','/desk/study/');
+    await boundary.goto(deskPath);
+    await taskLink(boundary).waitFor();
+    assert.equal(await taskLink(boundary).getAttribute('href'), taskCenterUrl);
+    const mobileCards = await boundary.locator('.desk-grid section').evaluateAll(cards =>
+      cards.map(card => card.getBoundingClientRect().left));
+    assert.equal(new Set(mobileCards).size, 1);
+    await boundaryContext.route(taskCenterUrl, route => route.fulfill({ body: 'Synthetic Task Center' }));
+    const opened = boundary.waitForEvent('popup');
+    await boundary.locator('[data-task-center]').click({ position: { x: 10, y: 10 } });
+    const taskPage = await opened;
+    await taskPage.waitForURL(taskCenterUrl);
+    await taskPage.close();
+    await boundary.evaluate(() =>
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    assert.equal(await boundary.locator('[data-task-center] a[href]').count(), 0);
+    await Promise.all([
+      boundary.waitForEvent('load'),
+      boundary.evaluate(() =>
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))),
+    ]);
+    await taskLink(boundary).waitFor();
+    await boundary.setViewportSize({ width: 1280, height: 800 });
+    const desktopCards = await boundary.locator('.desk-grid section').evaluateAll(cards =>
+      cards.map(card => card.getBoundingClientRect().left));
+    assert.equal(new Set(desktopCards).size, 2);
+    await boundary.setViewportSize(devices['iPhone 13'].viewport);
+    await boundary.goto('/desk/study/');
     await open(boundary,'概览');
     await boundary.getByText('2026-11-30 至 12-06',{exact:true}).waitFor();
     await boundary.getByRole('button',{name:'设置',exact:true}).click();
@@ -338,10 +372,17 @@ try {
   assert.equal(materialize(await database.snapshot(userA)).sessions.filter(row=>row.id===timerId).length,1);
   console.log('Legacy v2 fence preserves raw data; cloud disaster restore retains tombstones; shared timer resumes and saves once.');
 
+  const deskTab = await contextA.newPage();
+  await deskTab.goto(deskPath);
+  await taskLink(deskTab).waitFor();
   await a.getByRole('button',{name:'退出登录',exact:true}).click();await a.getByRole('button',{name:'登录',exact:true}).waitFor();
+  await deskTab.locator('[data-task-center] a[href]').waitFor({ state: 'detached' });
   assert.doesNotMatch(await a.locator('body').textContent(),/migration-new|55 分钟|46 分/);
   await a.getByLabel('邮箱',{exact:true}).fill('b@example.test');await a.getByLabel('密码',{exact:true}).fill('synthetic-password');
   await a.getByRole('button',{name:'登录',exact:true}).click();await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
+  await deskTab.reload();
+  assert.equal(await taskLink(deskTab).count(), 0);
+  await deskTab.close();
   await a.goto('/desk/study/');await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
   assert.match(await a.locator('#study-content').textContent(),/10 分钟/);
   assert.equal(materialize(await database.snapshot(userB)).sessions.length,1);

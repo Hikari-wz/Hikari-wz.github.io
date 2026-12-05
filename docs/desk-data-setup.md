@@ -12,6 +12,12 @@ hikari-desk 已连接并应用两份版本化结构迁移，安全扫描通过�
 
 参考：[官方 RLS](https://supabase.com/docs/guides/database/postgres/row-level-security)、[Auth 配置](https://supabase.com/docs/guides/auth/general-configuration)、[公开客户端 Key](https://supabase.com/docs/guides/api/api-keys)。不要假设免费套餐提供项目所需的自动备份。
 
+## 待办中心入口
+
+通过现有的 Supabase Auth 管理接口，为需要入口的 Desk 账号设置 `app_metadata.desk_task_center_url`，值为 QQ 待办助手的完整 HTTP(S) 地址。更新时保留账号的其他元数据。重新登录后访问 `/desk/`，即可在新标签页打开待办中心。入口需要 cloud 模式下的登录会话和有效地址，访问目标仍需连接相应的 Tailscale 私网。
+
+在同一个字段更新地址即可替换目标。实际地址保存在账号配置中，公开仓库和静态构建均无需填写。管理操作参考 [Supabase Auth Admin 更新账号](https://supabase.com/docs/reference/javascript/auth-admin-updateuserbyid)。
+
 ## 首次登录和多来源迁移
 
 1. 在各原始浏览器、设备、PWA 分别导出旧 JSON。如果已可访问新版 `/desk/data/`，其中“导出当前浏览器原始旧数据”无需登录，可以保留 state store 的原始 current 和恢复副本。云端故障时该导出也可用。

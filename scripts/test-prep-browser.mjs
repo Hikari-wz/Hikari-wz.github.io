@@ -244,7 +244,10 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     assert.ok(await row(phone, imported).getByRole('checkbox').isChecked());
 
     await phone.keyboard.press('Escape');
-    synthetic.commit.failures = 1;
+    const commitRoute = '**/rest/v1/rpc/desk_commit';
+    await phone.route(commitRoute, request => request.fulfill({
+      status: 503, json: { message: 'synthetic commit outage' },
+    }));
     const retryPlan = markdownPlan('高等数学', retryTask, retrySecondTask);
     await phone.locator('[data-import-file]').first().setInputFiles({
       name: '合成503计划.md', mimeType: 'text/markdown', buffer: retryPlan,
@@ -252,11 +255,15 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     const retryDialog = phone.locator('dialog[open]').filter({ hasText: '确认 Markdown 导入' });
     await retryDialog.locator('[data-import-item]').last().waitFor();
     for (const item of await retryDialog.locator('[data-import-item]').all()) await item.check();
-    await button(retryDialog, '确认导入').click();
+    await Promise.all([
+      phone.waitForResponse(response =>
+        response.url().endsWith('/rest/v1/rpc/desk_commit') && response.status() === 503),
+      button(retryDialog, '确认导入').click(),
+    ]);
     await phone.locator('#prep-status').filter({ hasText: '待同步' }).waitFor();
     assert.doesNotMatch(await phone.locator('#prep-status').innerText(), /已导入/);
-    assert.equal(synthetic.commit.failures, 0);
     assert.ok(!(await database.snapshot(userA)).some(row => row.kind === 'prepTasks' && row.payload?.title === retryTask));
+    await phone.unroute(commitRoute);
     await phone.reload();
     await synced(phone);
     await row(phone, retryTask).waitFor();
