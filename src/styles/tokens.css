@@ -1,21 +1,53 @@
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#faf9f5, #1a201f);
-  --panel: light-dark(#f1f0e9, #252d29);
-  --ink: light-dark(#202e2d, #eeeae0);
-  --secondary: light-dark(#53605b, #bdc8bd);
-  --muted: light-dark(#636b62, #adb7ad);
-  --rule: light-dark(#d6d9cf, #424b44);
-  --accent: light-dark(#99482e, #e6a080);
-  --button: light-dark(#28493e, #a5c8b0);
-  --button-text: light-dark(#fffdf5, #16271f);
-  --focus: light-dark(#116477, #95d8eb);
+  --paper: #faf9f5;
+  --panel: #f1f0e9;
+  --mat: #f7f2e7;
+  --mat-edge: #c5bfae;
+  --ink: #202e2d;
+  --secondary: #53605b;
+  --muted: #636b62;
+  --rule: #d6d9cf;
+  --accent: #99482e;
+  --button: #28493e;
+  --button-text: #fffdf5;
+  --focus: #116477;
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Hiragino Sans", sans-serif;
-  --serif: "Baskervville", Georgia, "Songti SC", "Noto Serif CJK SC", "Noto Serif CJK JP", "SimSun", serif;
+  --serif: "Baskervville", Georgia, "Songti SC", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", "Noto Serif CJK JP", serif;
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --gap: clamp(1.25rem, 4vw, 4rem);
   --radius: .65rem;
   --measure: 72rem;
+}
+:root[data-theme="dark"] {
+  --paper: #1a201f;
+  --panel: #252d29;
+  --mat: var(--panel);
+  --mat-edge: var(--rule);
+  --ink: #eeeae0;
+  --secondary: #bdc8bd;
+  --muted: #adb7ad;
+  --rule: #424b44;
+  --accent: #e6a080;
+  --button: #a5c8b0;
+  --button-text: #16271f;
+  --focus: #95d8eb;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #1a201f;
+    --panel: #252d29;
+    --mat: var(--panel);
+    --mat-edge: var(--rule);
+    --ink: #eeeae0;
+    --secondary: #bdc8bd;
+    --muted: #adb7ad;
+    --rule: #424b44;
+    --accent: #e6a080;
+    --button: #a5c8b0;
+    --button-text: #16271f;
+    --focus: #95d8eb;
+  }
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }

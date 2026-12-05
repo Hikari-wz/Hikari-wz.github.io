@@ -1,12 +1,28 @@
 body:has(.study) { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 .study {
-  --school: light-dark(#275e9b, #a0c7ff);
-  --self: light-dark(#31664d, #a5d6ae);
-  --project: light-dark(#724a88, #e1b5ee);
-  --surface: light-dark(#fffcf7, #202825);
-  --hero: light-dark(#e9efe7, #263b32);
+  --school: #275e9b;
+  --self: #31664d;
+  --project: #724a88;
+  --surface: #fffcf7;
+  --hero: #e9efe7;
   padding-block: clamp(1.65rem, 5vw, 3.8rem) 0;
   overflow-wrap: anywhere;
+}
+:root[data-theme="dark"] .study {
+  --school: #a0c7ff;
+  --self: #a5d6ae;
+  --project: #e1b5ee;
+  --surface: #202825;
+  --hero: #263b32;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .study {
+    --school: #a0c7ff;
+    --self: #a5d6ae;
+    --project: #e1b5ee;
+    --surface: #202825;
+    --hero: #263b32;
+  }
 }
 .study [hidden] { display: none !important; }
 .study-header, .study-between, .study-actions { display: flex; align-items: center; gap: .65rem; }

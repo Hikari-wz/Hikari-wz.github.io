@@ -15,7 +15,7 @@ const latest = (await Promise.all([visibleEntries('journal'), visibleEntries('le
       <p class="eyebrow"><span></span>HIKARI’S PERSONAL SPACE</p>
       <h1 id="greeting">你好，世界<span class="stop">。</span></h1>
       <p class="hello" lang="en">Hello, world.</p>
-      <p class="intro-line">{site.description}</p>
+      <p class="intro-line">{site.description.split(/(?<=，)/).map(clause => <span>{clause}</span>)}</p>
       <div class="hero-actions"><a class="button" href="#spaces">探索空间 <Icon name="down" size={16} /></a><a class="quiet-link" href="/about/">关于我 <Icon name="arrow" size={15} /></a></div>
     </div>
     <figure class="print">
