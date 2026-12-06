@@ -16,6 +16,7 @@ main { flex: 1; min-width: 0; }
 .wrap { width: min(calc(100% - var(--gap) * 2), var(--measure)); margin-inline: auto; }
 a { color: inherit; text-decoration: none; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+#main[tabindex="-1"]:focus { outline: none; }
 .skip { position: absolute; z-index: 10; transform: translateY(-150%); padding: .7rem 1.4rem; background: var(--ink); color: var(--paper); }
 .skip:focus { transform: none; }
 .header { border-bottom: 1px solid var(--rule); }
