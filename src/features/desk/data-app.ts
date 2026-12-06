@@ -1,5 +1,6 @@
 import { settle } from '../academic/review.ts';
 import { cloudEnabled, client, owner } from './client.ts';
+import { createTimerBar } from './timer-bar.ts';
 import { prepareDesk } from './ui.ts';
 import { legacyRaw, mergePreview, type Preview } from './migration.ts';
 import { importBackup, backupLimit } from '../study/storage.ts';
@@ -52,6 +53,7 @@ if (!cloudEnabled) {
   try {
     await prepareDesk(root, content);
     const repository = await openCloudRepository();
+    const timerBar = createTimerBar(root, content, { repository: () => repository });
     let source: DeskData | undefined;
     let sourceDeleted: Entity[] = [];
     let cloud: DeskData;
@@ -132,6 +134,7 @@ if (!cloudEnabled) {
         const cache = await pendingBackup();
         if (cache.pending.length) throw new Error('合并已保存在待同步队列，尚未确认云端成功。可在网络恢复后重试。');
         const result = await repository.read();
+        timerBar.sync(result);
         setMessage(`云端确认：${result.sessions.length} 条学习记录，共 ${result.sessions.reduce((n, row) => n + row.minutes, 0)} 分钟。请核对各来源并保留原始备份。`);
         source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
       }));
@@ -204,13 +207,13 @@ if (!cloudEnabled) {
         setMessage('已取消放弃操作，本设备待同步队列未改变；刚才导出的队列备份可保留备查。');
         return;
       }
-      await discardPending(); await repository.read(); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
+      await discardPending(); timerBar.sync(await repository.read()); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
       setMessage('已重新读取云端。可选择刚导出的队列文件，预览并合并需要保留的内容。');
     }));
     root.querySelector('[data-retry]')!.addEventListener('click', () => void run(async () => {
-      await repository.read();
+      timerBar.sync(await repository.read());
       setMessage('已完成云端核对与同步重试，最新状态见上方状态条。');
     }));
-    await repository.read();
+    timerBar.sync(await repository.read());
   } catch (error) { setMessage(error instanceof Error ? error.message : String(error), true); }
 }

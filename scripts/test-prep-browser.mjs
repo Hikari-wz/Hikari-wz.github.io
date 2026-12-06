@@ -271,6 +271,31 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     assert.ok((await database.snapshot(userA)).some(row => row.kind === 'prepTasks' && row.payload?.title === retrySecondTask));
     console.log('A 503 import remains unconfirmed in 待同步 state, then succeeds after reload retry.');
 
+    const timerTitle = '合成计时任务与成果';
+    await phone.locator('button[data-action=task-add]').first().click();
+    await phone.getByLabel('任务标题', { exact: true }).fill(timerTitle);
+    await phone.locator('dialog[open] form button[type=submit]').click();
+    await row(phone, timerTitle).getByRole('button', { name: '计时', exact: true }).click();
+    const strip = page => page.locator('.workbench-strip');
+    const timerToggle = (scope, name) => scope.getByRole('button', { name, exact: true });
+    await strip(phone).getByText('计时已开始。', { exact: true }).waitFor();
+    const startTimer = materialize(await database.snapshot(userA)).timer;
+    assert.equal(startTimer.subjectId, 'school-0');
+    await row(phone, retryTask).getByRole('button', { name: '计时', exact: true }).click();
+    await strip(phone).getByText(/已有一项活动计时/).waitFor();
+    assert.equal(materialize(await database.snapshot(userA)).timer.id, startTimer.id);
+
+    const companion = await contexts[0].newPage();
+    await companion.clock.setFixedTime(new Date('2026-11-28T02:06:00Z'));
+    await companion.goto('/desk/data/');
+    await timerToggle(strip(companion), '暂停计时').click();
+    await timerToggle(strip(phone), '继续计时').waitFor();
+    const prepUrl = phone.url();
+    await phone.goto('/desk/academic/');
+    await timerToggle(strip(phone), '继续计时').click();
+    await timerToggle(strip(companion), '暂停计时').waitFor();
+    await phone.goto(prepUrl);
+
     await button(phone, '资料').click();
     await phone.locator('[data-prep-input=upload]').setInputFiles({
       name: '合成资料.md', mimeType: 'text/markdown', buffer: fileBytes,
@@ -312,8 +337,128 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     assert.ok((await reader.boundingBox()).width > 850);
     assert.ok(await scroller.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await phone.setViewportSize(mobileViewport);
+    const readerTimer = reader.locator('.workbench-timer');
+    const checkWidths = () => phone.evaluate(() => [...document.querySelectorAll(
+      '.workbench-strip, .prep-materials__viewer-header, .prep-materials__viewer-header .workbench-timer',
+    )].every(node => node.scrollWidth <= node.clientWidth + 1) &&
+      document.documentElement.scrollWidth <= innerWidth);
+    for (const width of [390, 320]) {
+      await phone.setViewportSize({ width, height: 844 });
+      for (const [system, manual] of [['light', 'light'], ['light', 'dark'], ['dark', 'light']]) {
+        await phone.emulateMedia({ colorScheme: system });
+        // Apply the saved theme through the normal storage event while the modal covers the selector.
+        await companion.getByLabel('主题偏好').selectOption(manual);
+        await phone.waitForFunction(theme => document.documentElement.dataset.theme === theme, manual);
+        assert.ok(await checkWidths(), `Active timer overflows at ${width}px in ${system}/${manual}`);
+        assert.equal(await readerTimer.locator('[data-timer-clock]').evaluate(el => getComputedStyle(el).fontVariantNumeric), 'tabular-nums');
+      }
+    }
+    await phone.setViewportSize(mobileViewport);
     await phone.emulateMedia({ colorScheme: null });
+    await timerToggle(strip(companion), '暂停计时').click();
+    await timerToggle(readerTimer, '继续计时').waitFor();
+    await timerToggle(readerTimer, '继续计时').click();
+    await timerToggle(strip(companion), '暂停计时').waitFor();
+    const readerFinish = timerToggle(readerTimer, '结算计时');
+    await readerFinish.click();
+    const finish = phone.locator('dialog.workbench-timer-dialog');
+    const subject = finish.getByLabel('科目或项目');
+    await subject.waitFor();
+    assert.ok(await subject.evaluate(el => el === document.activeElement));
+    assert.equal(await finish.getByLabel('成果或备注').inputValue(), timerTitle);
+    assert.ok(await finish.getByRole('checkbox', { name: timerTitle, exact: true }).isChecked());
+    assert.equal(await finish.getByRole('checkbox', { name: retryTask, exact: true }).isChecked(), false);
+    await subject.selectOption('school-1');
+    assert.equal(await finish.getByRole('checkbox', { name: timerTitle, exact: true }).count(), 0);
+    await subject.selectOption('school-0');
     await phone.keyboard.press('Escape');
+    await finish.waitFor({ state: 'detached' });
+    assert.ok(await readerFinish.evaluate(el => el === document.activeElement));
+    assert.ok(await reader.isVisible());
+    assert.ok(await body.evaluate(el => el.scrollTop > 0));
+    await readerFinish.click();
+    await finish.getByLabel('学习日期').fill('2026-11-27');
+    await finish.getByLabel('实际时长').fill('12');
+    await finish.getByLabel('成果或备注').fill('自定义成果');
+    await finish.getByRole('button', { name: '保存并去录入成果', exact: true }).click();
+    await phone.waitForURL('**/desk/academic/?view=results&subject=school-0&session=' + startTimer.id);
+    const result = phone.locator('form[data-form=result]');
+    await result.waitFor();
+    assert.equal(await result.locator('[name=subjectId]').inputValue(), 'school-0');
+    assert.equal(await result.locator('[name=sessionId]').inputValue(), startTimer.id);
+    assert.equal(await result.locator('[name=day]').inputValue(), '2026-11-27');
+    assert.ok(await result.locator('[name=activity]').inputValue());
+    assert.ok(await result.locator('[name=metric]').inputValue());
+    const settled = materialize(await database.snapshot(userA));
+    assert.equal(settled.timer, null);
+    assert.ok(settled.prepTasks.find(task => task.title === timerTitle).done);
+    assert.equal(settled.prepTasks.find(task => task.title === retryTask).done, false);
+    assert.deepEqual(settled.sessions.find(session => session.id === startTimer.id), {
+      id: startTimer.id, day: '2026-11-27', subjectId: 'school-0', minutes: 12, quality: '', note: '自定义成果',
+    });
+    await result.locator('summary').filter({ hasText: '日期、结果类型与课次' }).click();
+    await result.locator('[name=metric]').selectOption('done');
+    await result.getByRole('button', { name: '保存', exact: true }).click();
+    await phone.locator('[data-academic-status]').filter({ hasText: '已保存' }).waitFor();
+    assert.equal(materialize(await database.snapshot(userA)).academic.results.find(item =>
+      item.sessionId === startTimer.id)?.day, '2026-11-27');
+    await strip(companion).locator('[data-timer-toggle]').waitFor({ state: 'hidden' });
+    await companion.close();
+
+    await phone.locator('nav button[data-view=home]').click();
+    const academicStart = phone.locator('[data-action=timer-start]');
+    const recommended = await academicStart.getAttribute('data-id');
+    await academicStart.click();
+    const current = phone.locator('[data-action=timer-current]');
+    await current.click();
+    assert.ok(await timerToggle(strip(phone), '暂停计时').evaluate(el => el === document.activeElement));
+    const recommendedTimer = materialize(await database.snapshot(userA)).timer;
+    assert.equal(recommendedTimer.subjectId, recommended);
+
+    await phone.goto(prepUrl);
+    await button(phone, '资料').click();
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = objects.map((object, index) => {
+      const offset = pdf.length;
+      pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+      return String(offset).padStart(10, '0') + ' 00000 n \n';
+    });
+    pdf += `xref\n0 4\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+    await phone.locator('[data-prep-input=upload]').setInputFiles({
+      name: '计时合成.pdf', mimeType: 'application/pdf', buffer: Buffer.from(pdf),
+    });
+    const pdfMaterial = phone.locator('li.prep-material').filter({ hasText: '计时合成.pdf' });
+    await pdfMaterial.locator('[data-prep-action=open-pdf]').click();
+    const pdfReader = phone.locator('dialog[data-prep-reader=pdf][open]');
+    const pdfTimer = pdfReader.locator('.workbench-timer');
+    await timerToggle(pdfTimer, '暂停计时').waitFor();
+    await phone.bringToFront();
+    const fourHoursLater = recommendedTimer.runningSince + 14_460_000;
+    await phone.clock.setFixedTime(new Date(fourHoursLater));
+    assert.equal(await phone.evaluate(() => Date.now()), fourHoursLater);
+    await pdfTimer.getByText(/已达 4 小时/).waitFor();
+    assert.ok(await checkWidths());
+    await timerToggle(pdfTimer, '暂停计时').click();
+    await timerToggle(pdfTimer, '继续计时').click();
+    await timerToggle(pdfTimer, '结算计时').click();
+    const corrected = recommended === 'school-1' ? 'school-0' : 'school-1';
+    await finish.getByLabel('科目或项目').selectOption(corrected);
+    await finish.getByLabel('实际时长').fill('7');
+    await finish.getByRole('button', { name: '保存计时记录', exact: true }).click();
+    await finish.waitFor({ state: 'detached' });
+    assert.ok(await pdfReader.isVisible());
+    assert.equal(materialize(await database.snapshot(userA)).sessions.find(item => item.id === recommendedTimer.id)?.subjectId, corrected);
+    await pdfReader.getByRole('button', { name: '关闭', exact: true }).click();
+    await pdfMaterial.getByRole('button', { name: '删除', exact: true }).click();
+    await pdfMaterial.waitFor({ state: 'detached' });
+    await phone.clock.setFixedTime(new Date('2026-11-28T02:00:00Z'));
+    console.log('Prep timer crosses pages and tabs, settles from both readers, prefills and saves an Academic result, and verifies the next-course action.');
+
     const download = phone.waitForEvent('download');
     await material.getByRole('button', { name: '下载', exact: true }).click();
     assert.deepEqual(await readFile(await (await download).path()), fileBytes);

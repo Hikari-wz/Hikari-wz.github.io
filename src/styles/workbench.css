@@ -200,3 +200,34 @@ body:has(.workbench) {
 @media (max-width: 350px) {
   .workbench-strip-actions { grid-column: 1 / -1; grid-row: auto; margin: 0; justify-self: start; }
 }
+
+/* The same timer controls appear in the sync strip and in the Prep reader. */
+.workbench-timer { min-width: 0; }
+.workbench-strip > .workbench-timer {
+  flex: 1 1 100%; grid-column: 1 / -1; border-top: 1px solid var(--rule);
+}
+.workbench > .workbench-timer {
+  padding-inline: .65rem; margin-block-end: 1rem; border-block: 1px solid var(--rule);
+}
+.workbench-timer-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0 .65rem;
+  padding-block: .2rem; font-size: .88rem; line-height: 1.35;
+}
+.workbench-timer-subject { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.workbench-timer-clock { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 650; }
+.workbench-timer [data-timer-dot] { color: var(--button); }
+.workbench-timer[data-timer-paused] [data-timer-dot] { color: var(--muted); }
+.workbench-timer-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
+.workbench-timer-actions .study-action { padding-inline: .55rem; font-size: inherit; }
+.workbench-timer-status, .workbench-timer-warning, .workbench-timer-dialog-status {
+  margin: .35rem 0 .55rem; color: var(--secondary); font-size: .88rem; overflow-wrap: anywhere;
+}
+.workbench-timer-status[data-error], .workbench-timer-warning, .workbench-timer-dialog-status[role="alert"] { color: var(--accent); }
+.workbench-timer-status a { margin-inline-start: .4rem; }
+.workbench-timer-dialog-status:empty { display: none; }
+.workbench-timer-fields, .workbench-timer-tasks { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.workbench-timer-fields > * + * { margin-block-start: .75rem; }
+.workbench-timer-tasks label {
+  display: flex; align-items: center; gap: .55rem; min-height: 44px; overflow-wrap: anywhere;
+}
+.workbench-timer-tasks input { flex: 0 0 auto; }

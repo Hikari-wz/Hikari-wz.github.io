@@ -81,6 +81,9 @@ export function home(data: DeskData, term: Term, now: number) {
     .filter(item => item.eligible).map(({ course }) => [course.subjectId, subjectName(data, course.subjectId)]));
   return card('下一步', next ? `<h3>${e(subjectLabel(data, next.subjectId))} · ${e(next.action)}</h3>
     ${next.minutes ? '<p>建议 ' + next.minutes + ' 分钟</p>' : ''}
+    ${data.subjects.some(subject => subject.id === next.subjectId && !subject.archived)
+      ? button(data.timer ? '查看当前计时' : '开始计时', data.timer ? 'timer-current' : 'timer-start', next.subjectId)
+      : ''}
     ${panel('建议详情', '<p>' + e(next.reason) + '</p>', 'next-reason')}` :
     `<p>${focus?.defer ? '今日已暂缓常规建议。' : stage === 'vacation' ? '休息中，当前没有急项。' : '当前没有需要优先安排的课程。'}</p>`) +
   card(urgent ? '急项' : '最近考核', `<p>${urgent ? e(urgent.title) + ' · ' + e(urgent.day) :
@@ -199,7 +202,7 @@ const resultLabel = (item: Result) => e(item.activity) + ' · ' + e(item.day) + 
   (item.metric === 'done' ? '已完成' : e(item.value!) + '/' + e(item.total!) + '（' + percent(normalized(item)) + '）') +
   (item.prompted === null ? '' : ' · 提示后正确 ' + percent(item.prompted / item.total!));
 
-export function results(data: DeskData, term: Term, today: string, prefill: string, entry: string) {
+export function results(data: DeskData, term: Term, today: string, prefill: string, entry: string, prefillSession = '') {
   const item = data.academic.results.find(row => row.id === entry && row.termId === term.id);
   const id = item?.subjectId || prefill || term.courses[0]?.subjectId || data.academic.otherId;
   const recent = data.academic.results.findLast(row => row.termId === term.id && row.subjectId === id);
@@ -207,6 +210,8 @@ export function results(data: DeskData, term: Term, today: string, prefill: stri
       session.day <= today && data.subjects.some(course => course.id === session.subjectId && course.track === 'school'))
     .sort((a, b) => b.day.localeCompare(a.day)).map(session =>
       [session.id, session.day + ' · ' + subjectName(data, session.subjectId) + ' · ' + session.minutes + ' 分']));
+  const initialSession = item ? undefined : data.sessions.find(session =>
+    session.id === prefillSession && session.subjectId === id && Object.hasOwn(sessionOptions, session.id));
   const activity = item?.activity ?? recent?.activity ?? resultActivities(data, term, id)[0];
   const metric = item?.metric ?? (recent?.activity === activity ? recent.metric : defaultMetric(activity, term, id));
   const choices = resultChoices(data, term, id);
@@ -222,8 +227,8 @@ export function results(data: DeskData, term: Term, today: string, prefill: stri
         select('condition', '作答条件', conditions, item?.condition ?? 'unknown') + select('attempt', '是否见过', attempts, item?.attempt ?? 'unknown')) +
         '<div class="academic-tags" role="group" aria-label="错因标签">' +
         resultTags.map(tag => check('tag-' + tag, tag, item?.tags.includes(tag) ?? false)).join('') + '</div>', 'result-detail') +
-      panel('日期、结果类型与课次', grid(select('metric', '结果类型', metrics, metric) + dateInput('day', '日期', item?.day ?? today) +
-        select('sessionId', '关联已保存课次', { '': '不关联', ...sessionOptions }, item?.sessionId)), 'result-options')) +
+      panel('日期、结果类型与课次', grid(select('metric', '结果类型', metrics, metric) + dateInput('day', '日期', item?.day ?? initialSession?.day ?? today) +
+        select('sessionId', '关联已保存课次', { '': '不关联', ...sessionOptions }, item?.sessionId ?? initialSession?.id)), 'result-options')) +
     (item ? button('返回新增成果', 'result-course', id) : '')) +
     card('成果历史', list(data.academic.results.filter(row => row.termId === term.id).sort((a, b) => b.day.localeCompare(a.day) || b.at - a.at)
       .map(row => '<strong>' + e(subjectLabel(data, row.subjectId)) + '</strong> · ' + resultLabel(row) + (row.note ? '<p>' + e(row.note) + '</p>' : '') +

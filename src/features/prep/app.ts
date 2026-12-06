@@ -1,5 +1,6 @@
 import { cloudEnabled, client } from '../desk/client.ts';
 import { openCloudRepository, pendingBackup, pendingWriteMessage, projected } from '../desk/repository.ts';
+import { createTimerBar } from '../desk/timer-bar.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { channelName } from '../study/storage.ts';
 import { localClock, monday, shiftDay, validDay } from '../study/time.ts';
@@ -37,6 +38,7 @@ let materialScope = '';
 
 let data: DeskData;
 let repository: CloudRepository | undefined;
+let timerBar: ReturnType<typeof createTimerBar>;
 let route: PrepRoute;
 let channel: BroadcastChannel | undefined;
 let dialog: HTMLDialogElement | undefined;
@@ -310,6 +312,7 @@ function courseControl(state: DeskData) {
 
 function taskActions(task: PrepTask, detail = false) {
   const actions = element('div', 'prep-task-actions');
+  if (!task.done) add(actions, button('计时', 'task-timer', { id: task.id, focusKey: `task-timer-${task.id}` }));
   add(actions, button('编辑', 'task-edit', { id: task.id, focusKey: `task-edit-${task.id}` }));
   if (detail) {
     add(actions,
@@ -541,6 +544,7 @@ let focusedKey = '';
 
 function render() {
   if (!data || blocked) return;
+  timerBar.sync(data);
   const active = document.activeElement;
   if (active instanceof HTMLElement && active.closest('[data-focus-key]')) {
     focusedKey = active.closest<HTMLElement>('[data-focus-key]')!.dataset.focusKey ?? '';
@@ -564,6 +568,7 @@ function render() {
         courseId,
         onError: report,
         read: () => materialsOf(data),
+        mountTimer: timerBar.mount,
         update: async mutate => {
           if (!repository || blocked) throw new Error('当前页面已不能写入私人资料。');
           const saved = await repository.updateWithOutcome(mutate);
@@ -1256,6 +1261,9 @@ root.addEventListener('click', event => {
       presetCourse,
       presetWeek,
     );
+  } else if (action === 'task-timer' && control instanceof HTMLButtonElement) {
+    const task = tasksOf(data).find(taskId(id));
+    if (task && !task.done && !taskControlsBusy() && !blocked) void timerBar.start(control, task.courseId, task);
   } else if (action === 'task-edit') {
     const task = tasksOf(data).find(taskId(id));
     if (task) openTaskDialog(task);
@@ -1313,13 +1321,20 @@ async function initialize() {
     });
     repository = await openCloudRepository();
     data = await repository.read();
+    timerBar = createTimerBar(root, content, {
+      repository: () => repository,
+      onChange: latest => {
+        data = latest;
+        if (!content.querySelector('dialog[open]')) render();
+      },
+    });
     route = parseRoute(data);
     history.replaceState(null, '', routeUrl(route));
     render();
     if (typeof BroadcastChannel === 'function') {
       channel = new BroadcastChannel(channelName);
       channel.addEventListener('message', () => {
-        pendingRefresh = true;
+        void refresh();
       });
     }
     window.addEventListener('focus', () => {
