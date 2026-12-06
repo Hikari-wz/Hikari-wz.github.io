@@ -30,6 +30,9 @@ const columns = (left: string, right: string, layout = 'study-equal') =>
   `<div class="study-columns ${layout}"><div class="study-stack">${left}</div><div class="study-stack">${right}</div></div>`;
 const muted = (text: string) => `<p class="study-muted">${text}</p>`;
 const actions = (...buttons: string[]) => `<div class="study-actions">${buttons.join('')}</div>`;
+const dangerGroup = (control: string) => `<span class="study-danger-group">${control}</span>`;
+const dangerBar = (note: string, control: string) =>
+  `<div class="study-danger-bar"><span>${note}</span>${control}</div>`;
 export const button = (label: string, action: string, cls = '', value = '') =>
   `<button type="button" class="study-action ${cls}" data-action="${action}" data-value="${e(value)}">${label}</button>`;
 const submit = (label: string) => `<button class="study-action primary" type="submit">${label}</button>`;
@@ -113,13 +116,13 @@ export function overview(data: StudyData, now: LocalTime) {
   const progress = card('本周投入', `<p class="study-total">${duration(stats.total)}</p>${metrics}
     ${target ? muted(`可分配 ${duration(target)} · 总预算完成 ${totalRate}% ${plan?.revision && plan.revision > 1 ? ' · 计划已调整' : ''}`) : ''}
     ${projectProgress(stats.actual, plan && targetsOf(plan))}
-    ${actions(button(plan ? '查看周计划' : '制定周计划', 'plan', !plan ? 'primary' : ''))}`);
+    ${actions(button(plan ? '查看周计划' : '制定周计划', 'plan'))}`);
   const exams = card('最近考试', `${closest ? `<p><strong>${e(closest.name)}</strong> · ${countdown(now, closest)}</p>` : muted('近期没有待考事项。')}
     ${urgent.length ? `<h3>未来 28 天的重要考试</h3>${list(urgent.map(exam => `${e(exam.name)} <small>${e(exam.day)}</small>`))}` : ''}
     ${actions(button('考试与任务', 'exams'))}`);
   const next = card('下一步建议', `<p>${e(advice.next)}</p>
     ${advice.messages.length ? `<h3>学习提醒</h3>${list(advice.messages.map(e))}` : ''}
-    ${week === shiftDay(now.day, -6) ? actions(button('开始本周复盘', 'review', 'primary')) : ''}`);
+    ${week === shiftDay(now.day, -6) ? actions(button('开始本周复盘', 'review')) : ''}`);
   const breakdown = stats.subjects.length ? card('科目与项目', list(stats.subjects.map(subject =>
     `<div class="study-between"><span>${e(subject.name)}</span><strong>${duration(subject.minutes)}</strong></div>`))) : '';
   return columns(hero + progress + breakdown, next + exams + card('本周成果', outcomes(data, sessions)), 'study-overview');
@@ -133,7 +136,7 @@ function examEntry(data: StudyData, exam: Exam, ended: boolean) {
     ${exam.note ? `<p>${e(exam.note)}</p>` : ''}
     ${actions(button('编辑', 'edit-exam', '', exam.id), ...(exam.status === 'scheduled' ? [
       button('标记完成', 'complete-exam', '', exam.id), button('取消考试', 'cancel-exam', '', exam.id),
-    ] : []), button('删除', 'delete-exam', 'danger', exam.id))}`;
+    ] : []), dangerGroup(button('删除', 'delete-exam', 'danger', exam.id)))}`;
 }
 
 const assessmentCertainty = { confirmed: '确定', tentative: '暂定', unknown: '未定' };
@@ -188,8 +191,10 @@ function assessmentForm(data: DeskData, item?: Assessment) {
     input('截止时刻（可选）', 'time', item?.time ?? '', 'type="time"'),
     dateInput('准备开始日（可选）', 'prepare', item?.prepare ?? '', '9998-12-31', false),
     `<label class="study-check"><input name="required" type="checkbox"${item?.required ? ' checked' : ''}>必需考核</label>`,
-  ) + `<div data-official-fields hidden>${input('开始时间（可选）', 'start', item?.examDraft?.start ?? '', 'type="time"')}
-    ${select('正式考试重要程度', 'importance', options(importanceNames, item?.examDraft?.importance ?? 'normal'))}
+  ) + `<div data-official-fields hidden>${fields(
+    input('开始时间（可选）', 'start', item?.examDraft?.start ?? '', 'type="time"'),
+    select('正式考试重要程度', 'importance', options(importanceNames, item?.examDraft?.importance ?? 'normal')),
+  )}
     ${muted('确定的考试计入 Study 的阶段与预算试算。')}</div>` +
     actions(submit(item ? '保存事项' : '添加事项')), item?.id);
 }
@@ -200,7 +205,7 @@ function academicSchedule(data: DeskData) {
   const canAdd = data.academic.terms.some(term => !term.archived);
   const entry = (item: Assessment) => `<details data-keep="due-${e(item.id)}">
     <summary>${e(item.title)} · ${assessmentKinds[item.kind]} · ${assessmentCertainty[item.certainty]}${item.day ? ' · ' + e(item.day) : ''} · ${assessmentStatus[item.status]}</summary>
-    ${assessmentForm(data, item)}${actions(button('删除事项', 'delete-assessment', 'danger', item.id))}</details>`;
+    ${assessmentForm(data, item)}${dangerBar('永久移除后将从当前学业日程删除该事项，无法撤销。', button('删除事项', 'delete-assessment', 'danger', item.id))}</details>`;
   const active = items.filter(item => item.status === 'scheduled');
   const closed = items.filter(item => item.status !== 'scheduled');
   return `<h3>考核与任务</h3>
@@ -303,7 +308,7 @@ function sessionEntries(data: StudyData, sessions: Session[], readOnly: boolean)
     return `<strong>${e(subject.name)}${subject.archived ? ' <small>已归档</small>' : ''}</strong> · ${duration(session.minutes)}
       <div class="study-muted">${session.day} · ${trackName(subject.track)}${session.quality ? ' · ' + e(session.quality) : ''}</div>
       ${session.note ? `<p>${e(session.note)}</p>` : ''}
-      ${readOnly ? '' : actions(button('编辑', 'edit-session', '', session.id), button('删除', 'delete-session', 'danger', session.id))}`;
+      ${readOnly ? '' : actions(button('编辑', 'edit-session', '', session.id), dangerGroup(button('删除', 'delete-session', 'danger', session.id)))}`;
   }));
 }
 
@@ -369,7 +374,7 @@ export function recordsView(data: StudyData, now: LocalTime, filter: RecordFilte
     ${timer ? `<p>${e(subjectName(data, timer.subjectId))} · ${timer.runningSince === null ? '已暂停' : '进行中'}</p>
       <p class="study-callout caution" id="study-timer-long" ${timerMs(timer, Date.now()) < 14_400_000 ? 'hidden' : ''}>计时已达 4 小时，保存前请核对实际投入。</p>
       ${actions(button(timer.runningSince === null ? '继续' : '暂停', timer.runningSince === null ? 'resume-timer' : 'pause-timer', '', timer.id),
-        button('结束并保存', 'finish', 'primary', timer.id), button('放弃', 'discard-timer', 'danger', timer.id))}`
+        button('结束并保存', 'finish', 'primary', timer.id), dangerGroup(button('放弃', 'discard-timer', 'danger', timer.id)))}`
     : form('timer', subjectFields(data) + actions(submit('开始计时')))}
     ${muted(cloudEnabled ? '休息、上课与等待 AI 时可以暂停。计时状态会同步到同一账号，离线时暂存在此设备等待同步。' : '休息、上课与等待 AI 时可以暂停。计时状态会保存在此设备。')}</section>`;
   const quick = `<section class="study-card" id="study-record" tabindex="-1"><h2>${editing ? '编辑学习记录' : '快速补录'}</h2>
@@ -437,10 +442,10 @@ export function settingsView(data: StudyData) {
   ) + `<datalist id="study-timezones"><option value="Asia/Shanghai"><option value="Asia/Tokyo"><option value="Europe/London"><option value="America/New_York"></datalist>
     <label class="study-check"><input type="checkbox" name="vacation"${settings.vacation ? ' checked' : ''}>开启寒暑假模式</label>` +
     muted('如只录入考试开始时间，阶段至少持续到开始后 1 分钟。每个阶段的三类比例合计须为 100%。') +
-    ratioInputs + actions(submit('保存设置'), button('恢复默认比例与机动时间', 'reset-ratios'))));
+    ratioInputs + actions(submit('保存设置'), dangerGroup(button('恢复默认比例与机动时间', 'reset-ratios', 'danger')))));
   const backups = card(cloudEnabled ? '数据与备份' : '本地数据与备份', `<p>${cloudEnabled ? 'Supabase 保存统一数据。此设备保留缓存与待同步队列；清理网站数据前请确认同步完成。迁移和完整云端备份请打开数据中心。' : '数据保存在此设备上当前浏览器的 IndexedDB。不同设备、浏览器及主屏幕应用可能各有一份数据。删除网页 App 或清理网站数据可能丢失记录。'}</p>
     <p>${cloudEnabled ? '可导出当前可见数据的 JSON。完整云端备份及合并恢复请使用数据中心；本地待同步内容须另外保留。' : '可定期导出完整 JSON 至 iCloud Drive。恢复备份会替换当前设备的数据，包括进行中的计时。文件只在本机读取。'}</p>
-    ${actions(button('导出 JSON', 'export', 'primary'), button('选择备份恢复', 'import'))}
+    ${actions(button('导出 JSON', 'export'), button('选择备份恢复', 'import'))}
     <input type="file" id="study-backup-file" aria-label="选择备份文件" accept=".json,application/json" hidden>
     <details><summary>添加到 iPhone 主屏幕</summary><p>在 Safari 打开学习工作台，点分享，再选择「添加到主屏幕」。若看到「作为网页 App 打开」，开启后再添加。从主屏幕图标打开后保持在线，等待离线准备完成。</p></details>`);
   return columns(timing, backups + card('科目与项目管理', muted('归档会从新记录的选项中隐藏，历史记录继续保留。') + subjectGroup), 'study-overview');

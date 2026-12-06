@@ -26,10 +26,9 @@
 .about-list > div { padding: 1.3rem 0; border-top: 1px solid var(--rule); display: grid; grid-template-columns: minmax(6rem, 10rem) 1fr; gap: 1rem; }
 .about-list dt { font-weight: 650; }
 .about-list a { display: inline-flex; align-items: center; gap: .4rem; text-decoration: underline; text-underline-offset: .2em; }
-@media(max-width: 940px) { .note-page .article-shell { grid-template-columns: minmax(0,1fr); } }
 @media(max-width: 740px) {
   .learn-layout { grid-template-columns: minmax(0,1fr); }
   .learn-sidebar { border: 1px solid var(--rule); border-radius: var(--radius); padding: .25rem 1rem; }
-  .learn-sidebar a { min-height: 44px; }
+  .learn-sidebar a, .about-list a { min-height: 44px; }
   .about-list > div { grid-template-columns: 1fr; gap: .25rem; }
 }

@@ -28,10 +28,10 @@
 .cover-type .imprint, .cover-date { font-size: .82rem; letter-spacing: .12em; }
 .cover-type .imprint::before { content: ''; display: inline-block; background: var(--accent); width: 2.3rem; height: 2px; vertical-align: middle; margin-right: .8rem; }
 .pdf-link, .map-link, .album .small-note a { border-bottom: 1px solid var(--rule); font-size: .83rem; }
-.pdf-link { display: inline-block; margin-top: 2.5rem; padding-block: .4rem; }
+.pdf-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 2.5rem; padding-block: .4rem; }
 .album-cover .plate { max-width: min(100%, 49vh); justify-self: center; }
-.album-index { display: flex; flex-wrap: wrap; gap: .2rem 1.5rem; padding-block: 1rem; border-bottom: 1px solid var(--rule); font-size: .86rem; }
-.album-index a { padding-block: .4rem; }
+.album-index { display: flex; flex-wrap: wrap; gap: 0 1.25rem; padding-block: .65rem; border-bottom: 1px solid var(--rule); font-size: .86rem; }
+.album-index a { display: inline-flex; align-items: center; min-height: 44px; padding: .4rem .25rem; }
 .album a:hover { color: var(--accent); }
 .album .story { margin: clamp(5rem,9vw,9rem) auto; max-width: 62rem; scroll-margin-top: 2rem; }
 .album .story-heading { margin-bottom: 1.8rem; }
@@ -83,7 +83,7 @@
   .cover-type h1 { margin: .65rem 0; font-size: clamp(2.7rem,11vw,4rem); }
   .pdf-link { margin-top: .55rem; }
   .album-cover .plate { max-width: 100%; width: min(100%,34vh); justify-self: end; }
-  .album-index { gap: 0 1.05rem; }
+  .album-index { gap: 0 .85rem; }
   .album .opening, .album .feature, .album .portrait, .album .diptych, .album .departure-pair, .album .triptych { display: block; }
   .album .feature { margin-inline: calc(-1 * var(--gap)); padding: 1.6rem var(--gap) 2rem; }
   .album .feature .story-heading, .album .portrait .story-heading { margin-bottom: 1rem; }
@@ -114,4 +114,14 @@
   .album .cover-type::before { position: absolute; top: -.3rem; right: 0; width: 2.3rem; margin: 0; }
   .album .colophon { padding-right: 0; max-width: none; }
   .album .colophon::after { position: static; display: block; margin: 1.5rem 0 0 auto; width: 60%; aspect-ratio: 380/247; }
+}
+:root[data-theme="dark"] .album .cover-type::before,
+:root[data-theme="dark"] .album .colophon::after {
+  filter: invert(.88) hue-rotate(180deg) contrast(.92) brightness(.95);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .album .cover-type::before,
+  :root:not([data-theme="light"]) .album .colophon::after {
+    filter: invert(.88) hue-rotate(180deg) contrast(.92) brightness(.95);
+  }
 }

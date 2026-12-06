@@ -29,5 +29,36 @@ const label = isJournal ? categories[entry.data.category] + '记录' : collectio
       {entry.collection === 'lab' && entry.data.projectUrl && <a class="button mt-8" href={entry.data.projectUrl}>打开项目 <Icon name="diagonal" size={15} /></a>}
     </article>
   </div>
-  {toc.length > 0 && <nav class="toc" aria-label="文章目录"><h2>本页目录</h2><ul>{toc.map(h => <li class:list={{nested: h.depth === 3}}><a href={'#' + h.slug}>{h.text}</a></li>)}</ul></nav>}
+  {toc.length > 0 && (
+    <nav class="toc" aria-label="文章目录">
+      <details open>
+        <summary><h2>本页目录</h2><Icon name="chevron" size={15} /></summary>
+        <ul>{toc.map(h => <li class:list={{nested: h.depth === 3}}><a href={'#' + h.slug}>{h.text}</a></li>)}</ul>
+      </details>
+    </nav>
+  )}
 </div>
+
+<script>
+  const toc = document.querySelector<HTMLDetailsElement>('.toc details');
+  const summary = toc?.querySelector<HTMLElement>('summary');
+  if (toc && summary) {
+    const compact = matchMedia('(max-width: 740px)');
+    const noteWide = matchMedia('(max-width: 940px)');
+    const isCompact = () => compact.matches || (noteWide.matches && !!toc.closest('.note-page'));
+    const syncAria = () => summary.setAttribute('aria-expanded', String(toc.open));
+    const syncLayout = () => {
+      const narrow = isCompact();
+      toc.open = !narrow;
+      summary.tabIndex = narrow ? 0 : -1;
+      syncAria();
+    };
+    toc.addEventListener('toggle', () => {
+      if (!isCompact() && !toc.open) toc.open = true;
+      syncAria();
+    });
+    syncLayout();
+    compact.addEventListener('change', syncLayout);
+    noteWide.addEventListener('change', syncLayout);
+  }
+</script>

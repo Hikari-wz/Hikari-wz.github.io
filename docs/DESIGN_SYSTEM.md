@@ -46,7 +46,7 @@
 | 页面 | 继承的构图与密度 | 相关实现 |
 | --- | --- | --- |
 | 首页 | 双栏首屏，宽松的图文间隔。740px 及以下首屏单列，空间入口两列。图随容器缩放，保留比例、署名与来源。 | [首页](../src/pages/index.astro) |
-| Journal / Learn 文章 | 文章壳最大 62rem，含阅读列及有内容时出现的目录。窄屏目录回到文档流；笔记另保留学科导航。 | [Article](../src/components/Article.astro) · [文章样式](../src/styles/article.css) |
+| Journal / Learn 文章 | 文章壳最大 62rem，含阅读列及有内容时出现的目录。窄屏目录在文章开头附近默认折叠，桌面端保持右侧边栏；笔记另保留学科导航。 | [Article](../src/components/Article.astro) · [文章样式](../src/styles/article.css) |
 | 摄影纪事 | 以图像尺寸和图序组织章节，图注紧随作品，叙事文字另限行宽。保留《日本十二日》的封面、章节节奏与浏览照片的入口。 | [PhotoJournal](../src/components/album/PhotoJournal.astro) · [特刊样式](../src/styles/album.css) |
 | Journal / Lab 目录 | 中文页名与英文眉题给出位置，日期、标题、类型构成可扫读的条目。项目详情沿用文章阅读层级，外部项目入口单独突出。 | [PageIntro](../src/components/PageIntro.astro) · [EntryList](../src/components/EntryList.astro) |
 | 学习管理 | 在共享壳内压缩页首与章节间距，留出当周上下文、主要操作与数据的空间。窄屏重排行与字段，按任务决定折叠位置。具体取舍见下节提案。 | [栏目样式](../src/styles/sections.css) · [工作台基础](../src/styles/workbench.css) · [Study](../src/features/study/study.css) |
@@ -69,7 +69,7 @@
 
 **现有入口与提案分列如下。** 优先复用语义与任务吻合的现成实现。新增功能样式优先限定到对应页面。未来有第二个相同用途且状态一致的调用方时，再评估提取共享表单字段、状态提示、数据表或对话框；本规范没有为它们预设组件 API。
 
-**现有跨页依赖。** Study、Academic、Prep 与数据中心共同加载 [workbench.css](../src/styles/workbench.css) 并使用 `.workbench` 根容器（Study 额外加载 `study.css` 并保留 `.study`），不再跨页引入 `study.css`。`--surface`（浅色 `#fffcf7`、深色 `#202825`）与 `--hero`（浅色 `#e9efe7`、深色 `#263b32`）定义在 `.workbench` 作用域内；通用工作台卡片 `.study-card` 统一采用全局 `--radius`（`.65rem`），共享账户登录与紧凑同步状态条（`.workbench-login` / `.workbench-strip`）由 [ui.ts](../src/features/desk/ui.ts) 与 `workbench.css` 统一提供。为保持渐进迁移，现有 `.study-*` 共享类名（页首、面包屑、卡片、按钮、表单、导航、进度条及状态提示）暂保留在 `workbench.css` 中。Academic 复用 `.study-nav`、`.study-card`、`.study-between` 与 `.study-progress`，课程分配进度条已统一使用 `--button` 墨绿（通过 `workbench.css` 默认回退，不再映射 Study 三轨配色）；Prep 复用 `.study-action`、`.study-card`、`.study-list` 与 `--surface`；数据中心复用卡片、表单与按钮；`.study-action.danger` 虚线危险边界已在 `workbench.css` 抽离为 Data Center、Prep、Academic 三方共享（Study 暂保持原实线样式至 Phase 4）。修改 `workbench.css` 规则时，按受影响的调用方回归 Study、Academic、Prep（含资料阅读器）与数据中心。[工作台基础](../src/styles/workbench.css) · [Study 专用](../src/features/study/study.css) · [Academic 覆盖](../src/features/academic/academic.css) · [Prep 覆盖](../src/features/prep/prep.css) · [资料阅读样式](../src/features/prep/prep-materials.css)
+**现有跨页依赖。** Study、Academic、Prep 与数据中心共同加载 [workbench.css](../src/styles/workbench.css) 并使用 `.workbench` 根容器（Study 额外加载 `study.css` 并保留 `.study`），不再跨页引入 `study.css`。`--surface`（浅色 `#fffcf7`、深色 `#202825`）与 `--hero`（浅色 `#e9efe7`、深色 `#263b32`）定义在 `.workbench` 作用域内；通用工作台卡片 `.study-card` 统一采用全局 `--radius`（`.65rem`），共享账户登录与紧凑同步状态条（`.workbench-login` / `.workbench-strip`）由 [ui.ts](../src/features/desk/ui.ts) 与 `workbench.css` 统一提供。为保持渐进迁移，现有 `.study-*` 共享类名（页首、面包屑、卡片、按钮、表单、导航、进度条及状态提示）暂保留在 `workbench.css` 中。Academic 复用 `.study-nav`、`.study-card`、`.study-between` 与 `.study-progress`，课程分配进度条已统一使用 `--button` 墨绿（通过 `workbench.css` 默认回退，不再映射 Study 三轨配色）；Prep 复用 `.study-action`、`.study-card`、`.study-list` 与 `--surface`；数据中心复用卡片、表单与按钮；`.study-action.danger` 虚线危险边界已在 `workbench.css` 统一，供 Data Center、Prep、Academic 与 Study 四方共享。修改 `workbench.css` 规则时，按受影响的调用方回归 Study、Academic、Prep（含资料阅读器）与数据中心。[工作台基础](../src/styles/workbench.css) · [Study 专用](../src/features/study/study.css) · [Academic 覆盖](../src/features/academic/academic.css) · [Prep 覆盖](../src/features/prep/prep.css) · [资料阅读样式](../src/features/prep/prep-materials.css)
 
 | 对象 | 现有实现 | 后续设计与验收要点（提案） |
 | --- | --- | --- |

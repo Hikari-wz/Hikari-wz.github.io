@@ -60,11 +60,11 @@ body:has(.workbench) {
 }
 .study-action:hover { border-color: var(--button); }
 .study-action.primary { color: var(--button-text); background: var(--button); border-color: var(--button); }
-.study-action.danger { color: var(--accent); }
-:is(.data-center, .prep, .academic) .study-action.danger {
+.study-action.danger {
+  color: var(--accent);
   border: 1px dashed var(--accent);
 }
-:is(.data-center, .prep, .academic) .study-action.danger:hover:not(:disabled) {
+.study-action.danger:hover:not(:disabled) {
   border-style: solid;
   border-color: var(--accent);
 }
