@@ -151,8 +151,11 @@ try {
   const deskPath = '/desk/';
   const taskLink = page => page.getByRole('link', { name: '打开待办中心（新标签页）', exact: true });
   await a.goto(deskPath);
+  assert.equal(await a.locator('.desk-grid section').count(), 4);
+  assert.equal(await a.locator('[data-task-center]').isVisible(), true);
   assert.equal(await taskLink(a).count(), 0);
   assert.equal(await a.locator('[data-task-center] a[href]').count(), 0);
+  assert.match(await a.locator('[data-task-center]').textContent(), /登录并获授权后可用/);
   assert.ok(!(await readFile('dist-cloud/desk/index.html', 'utf8')).includes(taskCenterUrl));
   async function open(page,name) {await page.getByRole('navigation',{name:'学习工作台导航'}).getByRole('button',{name,exact:true}).click();}
   async function saveTimezone(page, timezone) {
@@ -381,7 +384,10 @@ try {
   await a.getByLabel('邮箱',{exact:true}).fill('b@example.test');await a.getByLabel('密码',{exact:true}).fill('synthetic-password');
   await a.getByRole('button',{name:'登录',exact:true}).click();await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
   await deskTab.reload();
+  assert.equal(await deskTab.locator('[data-task-center]').isVisible(), true);
   assert.equal(await taskLink(deskTab).count(), 0);
+  assert.equal(await deskTab.locator('[data-task-center] a[href]').count(), 0);
+  assert.match(await deskTab.locator('[data-task-center]').textContent(), /未获授权/);
   await deskTab.close();
   await a.goto('/desk/study/');await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
   assert.match(await a.locator('#study-content').textContent(),/10 分钟/);

@@ -96,7 +96,8 @@ export function home(data: DeskData, term: Term, now: number) {
     (!term.courses.length ? '<button class="study-action" type="button" data-view="courses">配置课程</button>' : '')) +
   (Object.keys(choices).length ? card('今日重点', panel('调整今日重点', '<form data-form="next" data-id="' + e(term.id) + '">' +
     select('choice', '今日重点', { auto: '恢复自动建议', defer: '今天暂缓', change: '换一门课' }, focus?.defer ? 'defer' : focus ? 'change' : 'auto') +
-    '<div data-focus-course>' + select('subjectId', '课程', { '': '请选择', ...choices }, focus?.subjectId) + '</div></form>', 'next')) : '');
+    '<div data-focus-course>' + select('subjectId', '课程', { '': '请选择', ...choices }, focus?.subjectId) + '</div></form>', 'next')) : '') +
+  (cloudEnabled ? '<p class="academic-prep-entry"><span>课程任务与资料 · 按周推进作业与讲义</span><a class="workbench-text-action" href="/desk/academic/prep/">课程学习与备考中心<span aria-hidden="true">&nbsp;→</span></a></p>' : '');
 }
 
 function courseForm(data: DeskData, course: Course) {
