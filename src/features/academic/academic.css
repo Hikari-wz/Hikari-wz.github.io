@@ -1,6 +1,17 @@
 .academic [data-academic-content] { display: grid; gap: 1rem; }
 .academic .study-card { min-width: 0; overflow-wrap: anywhere; }
-.academic-header-actions { justify-content: flex-end; }
+.academic-prep-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem 1rem;
+  margin: .1rem 0 0;
+  padding: .65rem .15rem .15rem;
+  border-top: 1px solid var(--rule);
+  color: var(--secondary);
+  font-size: .92rem;
+}
 .academic .academic-meta { display: flex; flex-wrap: wrap; gap: .45rem 1.2rem; }
 .academic .academic-meta p { margin: 0; }
 .academic .academic-metric { font-family: var(--serif); font-size: clamp(1.45rem, 4vw, 2.4rem); font-variant-numeric: tabular-nums; }
@@ -86,9 +97,6 @@
     flex-direction: column;
     align-items: stretch;
     gap: .75rem;
-  }
-  .academic-header-actions {
-    justify-content: flex-start;
   }
   .academic .academic-inline-form .study-field {
     max-width: none;

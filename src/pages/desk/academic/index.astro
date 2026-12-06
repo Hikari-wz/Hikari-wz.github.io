@@ -11,12 +11,7 @@ import '@/features/academic/academic.css';
         <a class="study-breadcrumb" href="/desk/" lang="en">Desk</a>
         <h1>学业中心</h1>
       </div>
-      <div class="study-actions academic-header-actions">
-        {import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' && (
-          <a class="study-action" href="/desk/academic/prep/">课程学习与备考中心</a>
-        )}
-        <button class="study-action" type="button" data-view="settings">设置</button>
-      </div>
+      <button class="study-action" type="button" data-view="settings">设置</button>
     </header>
     <nav class="study-nav" aria-label="学业中心导航">
       <button type="button" data-view="home" aria-current="page"><Icon name="chart" size={20} />概览</button>
