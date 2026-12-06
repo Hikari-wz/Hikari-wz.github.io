@@ -21,11 +21,7 @@
 .muted { color: var(--muted); font-size: .9rem; margin-top: .5rem; }
 .note-page { padding-top: 2.3rem; }
 .note-page .article-shell { padding-top: 0; }
-.desk-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1rem; }
-.desk-grid section { padding: clamp(1.2rem,3vw,2.1rem); background: var(--panel); border-radius: var(--radius); }
-.desk-grid svg { color: var(--accent); }
-.desk-grid h3 { margin-block: .9rem .3rem; font-weight: 650; }
-.desk-grid p, .about-list dd { color: var(--secondary); }
+.about-list dd { color: var(--secondary); }
 .about-list { max-width: 49rem; }
 .about-list > div { padding: 1.3rem 0; border-top: 1px solid var(--rule); display: grid; grid-template-columns: minmax(6rem, 10rem) 1fr; gap: 1rem; }
 .about-list dt { font-weight: 650; }
@@ -35,6 +31,5 @@
   .learn-layout { grid-template-columns: minmax(0,1fr); }
   .learn-sidebar { border: 1px solid var(--rule); border-radius: var(--radius); padding: .25rem 1rem; }
   .learn-sidebar a { min-height: 44px; }
-  .desk-grid { gap: .6rem; }
   .about-list > div { grid-template-columns: 1fr; gap: .25rem; }
 }

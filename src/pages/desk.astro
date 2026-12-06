@@ -2,33 +2,50 @@
 import Site from '@/layouts/Site.astro';
 import Icon from '@/components/Icon.astro';
 import PageIntro from '@/components/PageIntro.astro';
-import '@/styles/sections.css';
+const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
 ---
 <Site title="个人工作台" description="个人工具与学习工作台。">
   <PageIntro name="个人工作台" en="Desk" description="为日常学习和个人项目留一处可以随时回来的地方。" />
   <div class="desk-grid">
     <section>
-      <Icon name="plan" size={23} />
+      <div class="desk-card-head">
+        <Icon name="plan" size={24} />
+        <i lang="en">Study</i>
+      </div>
       <h2>学习工作台</h2>
-      <p>分配一周的学习时间、记录投入，并回顾真正掌握的知识与完成的项目。{import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' ? '登录后在不同设备共享学习数据。' : '记录保存在当前设备的浏览器中。'}</p>
-      <a class="button" href="/desk/study/">打开学习工作台</a>
+      <p>分配一周的学习时间、记录投入，并回顾真正掌握的知识与完成的项目。{cloudMode ? '登录后在不同设备共享学习数据。' : '记录保存在当前设备的浏览器中。'}</p>
+      <a class="button" href="/desk/study/">打开学习工作台<span aria-hidden="true"> →</span></a>
     </section>
     <section>
-      <Icon name="book" size={23} />
+      <div class="desk-card-head">
+        <Icon name="book" size={24} />
+        <i lang="en">Academic</i>
+      </div>
       <h2>学业中心</h2>
       <p>安排课内复习，记录阶段成果，查看每周投入与下一步。</p>
-      <a class="button" href="/desk/academic/">打开学业中心</a>
+      <a class="button" href="/desk/academic/">打开学业中心<span aria-hidden="true"> →</span></a>
     </section>
-    {import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' && (
-      <section class="task-center" data-task-center hidden>
-        <Icon name="check" size={23} />
-        <h2>待办中心</h2>
-        <p>自动识别 QQ 群通知，集中查看和管理待办。</p>
-        <a class="button" target="_blank" rel="noopener noreferrer">打开待办中心（新标签页）</a>
-      </section>
-    )}
   </div>
-  {import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' && <p><a href="/desk/data/">数据中心 · 登录、迁移与备份</a></p>}
+  {cloudMode && (
+    <div class="desk-secondary">
+      <section class="desk-row task-center" data-task-center hidden>
+        <Icon name="check" size={24} />
+        <div>
+          <h2>待办中心</h2>
+          <p>自动识别 QQ 群通知，集中查看和管理待办。</p>
+        </div>
+        <a class="desk-row-link" target="_blank" rel="noopener noreferrer">打开待办中心（新标签页）<span aria-hidden="true">&nbsp;↗</span></a>
+      </section>
+      <section class="desk-row">
+        <Icon name="archive" size={24} />
+        <div>
+          <h2>数据中心</h2>
+          <p>管理账户、迁移原浏览器的数据，保存本地与云端备份。</p>
+        </div>
+        <a class="desk-row-link" href="/desk/data/">进入数据中心<span aria-hidden="true">&nbsp;→</span></a>
+      </section>
+    </div>
+  )}
 </Site>
 <script>
   import { cloudEnabled, client } from '@/features/desk/client.ts';
@@ -64,13 +81,76 @@ import '@/styles/sections.css';
   }
 </script>
 <style>
-  h2 { font: 600 1.4rem var(--serif); }
-  .button { margin-top: 1rem; }
+  [hidden] { display: none !important; }
+  .desk-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.15rem;
+  }
+  .desk-grid section {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--button) 6%, var(--paper));
+    padding: clamp(1.2rem, 3vw, 2.3rem);
+  }
+  .desk-grid section:nth-child(2) { background: var(--panel); }
+  .desk-card-head {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--button);
+    margin-bottom: clamp(1.1rem, 2.4vw, 2.1rem);
+  }
+  .desk-card-head i { font: italic 1.15rem var(--serif); color: var(--secondary); }
+  .desk-grid h2 { font: 620 clamp(1.55rem, 2.4vw, 2.05rem)/1.35 var(--serif); margin: 0; }
+  .desk-grid p { max-width: 34em; margin: .55rem 0 1.4rem; color: var(--secondary); }
+  .desk-grid .button { margin-top: auto; gap: .45rem; }
+
+  .desk-secondary {
+    border-top: 1px solid var(--rule);
+    margin-top: clamp(1.4rem, 3vw, 2rem);
+  }
+  .desk-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 1.1rem;
+    padding: 1.1rem .2rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .desk-row svg { color: var(--button); flex: none; }
+  .desk-row h2 { font: 600 1.3rem/1.35 var(--serif); margin: 0; }
+  .desk-row p { font-size: .92rem; color: var(--secondary); margin: .26rem 0 0; }
+  .desk-row-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 .2rem;
+    color: var(--secondary);
+    text-decoration: underline;
+    text-underline-offset: .25em;
+    font-size: .9rem;
+    font-weight: 550;
+  }
+  .desk-row-link:hover { color: var(--accent); }
+
   .task-center { position: relative; }
-  .task-center .button::after { content: ''; position: absolute; inset: 0; }
-  .task-center .button:hover { filter: none; }
-  .task-center:hover, .task-center:focus-within { box-shadow: inset 0 0 0 1px var(--accent); }
-  @media (max-width: 560px) {
-    .desk-grid { grid-template-columns: minmax(0, 1fr); }
+  .task-center .desk-row-link::after { content: ''; position: absolute; inset: 0; }
+  .task-center:hover .desk-row-link,
+  .task-center:focus-within .desk-row-link { color: var(--accent); }
+  .task-center:focus-within { box-shadow: inset 0 0 0 1px var(--accent); border-radius: .25rem; }
+
+  @media (max-width: 740px) {
+    .desk-grid { grid-template-columns: minmax(0, 1fr); gap: .8rem; }
+    .desk-grid section { padding: 1.05rem 1.15rem; }
+    .desk-card-head { margin-bottom: .75rem; }
+    .desk-grid p { margin: .4rem 0 1rem; }
+    .desk-secondary { margin-top: 1.25rem; }
+    .desk-row { grid-template-columns: 24px minmax(0, 1fr); gap: .25rem .8rem; padding: .95rem .1rem; }
+    .desk-row-link { grid-column: 2; justify-self: start; }
   }
 </style>
