@@ -257,16 +257,6 @@
   border-inline-start: 1px solid var(--rule);
 }
 
-.prep .study-action.danger {
-  border: 1px dashed var(--accent);
-  color: var(--accent);
-}
-
-.prep .study-action.danger:hover:not(:disabled) {
-  border-style: solid;
-  border-color: var(--accent);
-}
-
 .prep-task-actions .study-action,
 .prep-material__actions .study-action {
   min-height: 38px;

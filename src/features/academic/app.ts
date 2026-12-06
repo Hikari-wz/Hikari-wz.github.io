@@ -2,7 +2,8 @@ import { prepareDesk } from '../desk/ui.ts';
 import { cloudEnabled } from '../desk/client.ts';
 import { channelName, exportBackupBlob, importBackupFile, openStudyRepository, requireCurrent, same, type StudyRepository } from '../study/storage.ts';
 import { localClock, monday, validDay } from '../study/time.ts';
-import { baselineAt, scheduleOf } from './allocation.ts';
+import { baselineAt, scheduleOf, stageNames } from './allocation.ts';
+import { subjectName } from '../study/views.ts';
 import { blankCourse, currentTerm, inTerm, inputsOf, reserveId,
   type Course, type DeskData, type Material, type Result, type Route, type Stage, type Term, type Vector } from './model.ts';
 import { recordDecision } from './review.ts';
@@ -106,6 +107,44 @@ function go(target: View) {
 }
 function allowDiscard() {
   return !dirty || confirm('此处有未保存的输入。放弃并继续？');
+}
+function confirmDanger(kind: string | undefined, id: string, term: Term | undefined) {
+  if (kind === 'delete-route') {
+    const target = term?.routes.find(item => item.id === id);
+    const title = target ? `${target.label || stageNames[target.stage]}（${target.from} 至 ${target.through}）` : id;
+    return confirm(
+      `对象：训练阶段区间「${title}」。\n` +
+      '后果：确认后将从当前学期复习路线永久移除该阶段区间，无法恢复；已保存的学习记录不受影响。\n\n' +
+      '确认移除此区间？',
+    );
+  }
+  if (kind === 'delete-result') {
+    const target = data.academic.results.find(item => item.id === id);
+    const title = target ? `${subjectName(data, target.subjectId)} · ${target.activity} · ${target.day}` : id;
+    return confirm(
+      `对象：成果记录「${title}」。\n` +
+      '后果：确认后将从当前学期永久删除该条成果记录（含错因与作答条件），周报趋势将按剩余记录重算且无法撤销。\n\n' +
+      '确认删除这条成果记录？',
+    );
+  }
+  if (kind === 'delete-material') {
+    const target = data.academic.materials.find(item => item.id === id);
+    const title = target ? target.title : id;
+    return confirm(
+      `对象：资料索引「${title}」。\n` +
+      '后果：确认后将从当前课程永久移除该条资料索引，无法自动恢复。\n\n' +
+      '确认删除这条资料索引？',
+    );
+  }
+  if (kind === 'archive-term') {
+    const target = data.academic.terms.find(item => item.id === id);
+    return confirm(
+      `对象：学期「${target?.name ?? id}」。\n` +
+      '后果：确认后将该学期归档（若为当前学期需另选或恢复）；所有历史学习记录与成果完整保留，可随时在设置中恢复。\n\n' +
+      '确认归档此学期？',
+    );
+  }
+  return true;
 }
 
 type Row<T> = { rows: T[]; original: T[]; identify: (row: T) => string };
@@ -363,9 +402,8 @@ async function action(button: HTMLButtonElement) {
     render();
     return;
   }
-  if (kind?.startsWith('delete') && !confirm('删除此项？')) return;
-  if (kind === 'archive-term' && !confirm('归档该学期并保留历史？')) return;
   const term = termOf(data);
+  if (!confirmDanger(kind, id, term)) return;
   await commit((state, now) => {
     const academic = state.academic;
     if (kind === 'confirm' || kind === 'reject') {

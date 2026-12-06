@@ -19,17 +19,17 @@ const html = String.raw;
 const card = (title: string, body: string) => html`<section class="study-card"><h2>${e(title)}</h2>${body}</section>`;
 const panel = (title: string, body: string, id: string, open = false) =>
   html`<details data-keep="${e(id)}" ${open ? 'open' : ''}><summary>${e(title)}</summary>${body}</details>`;
-const button = (title: string, action: string, id = '') =>
-  html`<button class="study-action" type="button" data-action="${e(action)}" data-id="${e(id)}">${e(title)}</button>`;
+const button = (title: string, action: string, id = '', danger = false) =>
+  html`<button class="study-action${danger ? ' danger' : ''}" type="button" data-action="${e(action)}" data-id="${e(id)}">${e(title)}</button>`;
 const submit = (title = '保存') => html`<button class="study-action primary" type="submit">${e(title)}</button>`;
-const form = (action: string, id: string, body: string, submitText?: string) =>
-  html`<form data-form="${e(action)}" data-id="${e(id)}">${body}<div class="study-actions">${submit(submitText)}</div></form>`;
+const form = (action: string, id: string, body: string, submitText?: string, className = '') =>
+  html`<form${className ? ` class="${e(className)}"` : ''} data-form="${e(action)}" data-id="${e(id)}">${body}<div class="study-actions">${submit(submitText)}</div></form>`;
 const input = (name: string, label: string, value: string | number = '', attrs = 'maxlength="120"') =>
-  html`<label>${e(label)}<input name="${e(name)}" value="${e(value)}" ${attrs}></label>`;
+  html`<label class="study-field">${e(label)}<input name="${e(name)}" value="${e(value)}" ${attrs}></label>`;
 const select = (name: string, label: string, values: Record<string, string>, value = '') =>
-  html`<label>${e(label)}<select name="${e(name)}">${options(values, value)}</select></label>`;
+  html`<label class="study-field">${e(label)}<select name="${e(name)}">${options(values, value)}</select></label>`;
 const check = (name: string, label: string, on: boolean) =>
-  html`<label><input type="checkbox" name="${e(name)}" ${on ? 'checked' : ''}> ${e(label)}</label>`;
+  html`<label class="study-check"><input type="checkbox" name="${e(name)}" ${on ? 'checked' : ''}><span>${e(label)}</span></label>`;
 const dates = (from = '', through = '', required = false) => input('from', '开始日', from, 'type="date"' + (required ? ' required' : '')) +
   input('through', '结束日（含）', through, 'type="date"' + (required ? ' required' : ''));
 const percent = (ratio: number | null | undefined) => ratio == null ? '—' : `${Math.round(ratio * 100)}%`;
@@ -56,12 +56,11 @@ function courseProgress(data: DeskData, minutes: Vector, target: Vector, total: 
     const name = e(subjectLabel(data, id));
     const done = minutes[actualId] ?? 0;
     const plan = budgetMinutes[id];
-    const color = [...id].reduce((hash, char) => (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0, 0) % 3;
     const completion = plan > 0 ? ' · 完成 ' + percent(done / plan) : '';
     const over = plan !== undefined && done > plan ? ' · 超出 ' + duration(done - plan) : '';
     const meter = plan > 0 || (plan === 0 && done > 0) ?
       `<meter aria-label="${name}计划完成进度" min="0" max="${plan || 1}" value="${plan ? Math.min(done, plan) : 1}"></meter>` : '';
-    return `<li class="study-progress" data-track="${['school', 'self', 'project'][color]}">
+    return `<li class="study-progress">
       <div class="study-between"><span class="study-track-name">${name}</span><strong>${duration(done)} / ${plan === undefined ? '未设计划' : duration(plan)}</strong></div>
       ${meter}<small>实际占比 ${total ? (actual[actualId] ?? 0) + '%' : '—'} · 目标占比 ${Object.hasOwn(planned, id) ? planned[id] + '%' : '—'}${completion}${over}</small>
     </li>`;
@@ -144,7 +143,9 @@ export function courses(data: DeskData, term: Term, now: number) {
       panel('资料索引', (index.length === 6 || index.length === 7 ?
         '<p>可留一套摸底、' + (index.length - 3) + ' 套专项、两套封存。优先考虑封存最近两套。</p>' : '') +
         index.map(row => panel(row.title + ' · ' + uses[row.use],
-          (row.note ? '<p>' + e(row.note) + '</p>' : '') + form('material', row.id, materialForm(row)) + button('删除索引', 'delete-material', row.id), 'material-' + row.id)).join('') +
+          (row.note ? '<p>' + e(row.note) + '</p>' : '') + form('material', row.id, materialForm(row)) +
+          '<div class="academic-danger-bar"><span>移除后将从当前课程删除这条资料索引，无法自动恢复。</span>' +
+          button('删除索引', 'delete-material', row.id, true) + '</div>', 'material-' + row.id)).join('') +
         panel('添加资料', form('material-add', item.id, materialForm()), 'material-new-' + item.id), 'materials-' + item.id),
       'course-' + item.id);
   }).join('') + panel('新增共享科目', form('subject-add', '', input('name', '课程名称', '', 'maxlength="120" required')), 'subject-new'));
@@ -157,7 +158,9 @@ function studyRoute(term: Term) {
   return panel('复习路线', form('stage', term.id, grid(select('override', '手动阶段', { '': '随日期与 Study', ...stageNames }, term.override) +
     dateInput('examWeek', '预计考试周（周一）', term.examWeek))) +
     term.routes.map(route => panel(route.label || stageNames[route.stage], (route.focus ? '<p>' + e(route.focus) + '</p>' : '') +
-      form('route', route.id, routeForm(route)) + button('移除区间', 'delete-route', route.id), 'route-' + route.id)).join('') +
+      form('route', route.id, routeForm(route)) +
+      '<div class="academic-danger-bar"><span>移除后将从当前学期复习路线删除该阶段区间（不影响已保存学习记录）。</span>' +
+      button('移除区间', 'delete-route', route.id, true) + '</div>', 'route-' + route.id)).join('') +
     panel('新增阶段或休息区间', form('route', '', routeForm()), 'new-route'), 'study-route');
 }
 
@@ -216,13 +219,15 @@ export function results(data: DeskData, term: Term, today: string, prefill: stri
       panel('可比条件与错因', grid(select('scope', '范围或题库', { '': '未分组', ...toOptions(choices.scopes) }, item?.scope) +
         select('difficulty', '难度', { '': '未分组', ...choices.difficulties }, item?.difficulty) +
         select('condition', '作答条件', conditions, item?.condition ?? 'unknown') + select('attempt', '是否见过', attempts, item?.attempt ?? 'unknown')) +
-        grid(resultTags.map(tag => check('tag-' + tag, tag, item?.tags.includes(tag) ?? false)).join('')), 'result-detail') +
+        '<div class="academic-tags" role="group" aria-label="错因标签">' +
+        resultTags.map(tag => check('tag-' + tag, tag, item?.tags.includes(tag) ?? false)).join('') + '</div>', 'result-detail') +
       panel('日期、结果类型与课次', grid(select('metric', '结果类型', metrics, metric) + dateInput('day', '日期', item?.day ?? today) +
         select('sessionId', '关联已保存课次', { '': '不关联', ...sessionOptions }, item?.sessionId)), 'result-options')) +
     (item ? button('返回新增成果', 'result-course', id) : '')) +
     card('成果历史', list(data.academic.results.filter(row => row.termId === term.id).sort((a, b) => b.day.localeCompare(a.day) || b.at - a.at)
       .map(row => '<strong>' + e(subjectLabel(data, row.subjectId)) + '</strong> · ' + resultLabel(row) + (row.note ? '<p>' + e(row.note) + '</p>' : '') +
-        '<div class="study-actions">' + button('编辑', 'edit-result', row.id) + button('删除', 'delete-result', row.id) + '</div>')));
+        '<div class="study-actions">' + button('编辑', 'edit-result', row.id) +
+        '<span class="academic-danger-group">' + button('删除', 'delete-result', row.id, true) + '</span></div>')));
 }
 
 export function review(data: DeskData, term: Term, week: string, now: number, close: boolean) {
@@ -244,8 +249,8 @@ export function review(data: DeskData, term: Term, week: string, now: number, cl
   const labels = { pending: '待生效', applied: '已生效', invalid: '需重新确认', paused: '已暂停', rejected: '已拒绝' };
   return {
     preview,
-    html: card('学业周报', form('review-week', '', dateInput('week', '查看日期所在周', week), '查看周报') +
-      '<p>' + e(week) + ' 至 ' + e(report.through) + ' · ' + (report.complete ? '已完周' : '进行中') + ' · 课内 ' +
+    html: card('学业周报', form('review-week', '', dateInput('week', '查看日期所在周', week), '查看周报', 'academic-inline-form') +
+      '<p class="academic-review-summary">' + e(week) + ' 至 ' + e(report.through) + ' · ' + (report.complete ? '已完周' : '进行中') + ' · 课内 ' +
       duration(report.total) + ' · ' + new Set(report.records.map(item => item.day)).size + ' 个学习日' +
       (report.budget === null ? ' · A 轨预算未知' : ' · A 轨计划 ' + duration(report.budget) + ' · 完成率 ' + percent(report.rate)) + '</p>' +
       (!report.history ? '<p>缺少稳定或可追溯的目标配置，投入判断证据不足。</p>' : '') +
@@ -266,7 +271,7 @@ export function review(data: DeskData, term: Term, week: string, now: number, cl
           (item.course.focus || item.course.focus2 ? '<p>' + e([item.course.focus, item.course.focus2].filter(Boolean).join(' · ')) + '</p>' : '');
       })), 'review-courses') +
       (localClock(now, data.settings.timezone).day === shiftDay(week, 6) && !close ?
-        button('以今天的数据结束本周预览', 'close-week') : '')) +
+        '<div class="study-actions academic-review-actions">' + button('以今天的数据结束本周预览', 'close-week') + '</div>' : '')) +
       card('分配调整', (preview ? '<h3>目标周 ' + e(preview.week) + '</h3>' + evidence(preview) +
         '<div class="study-actions">' + button('确认应用', 'confirm') + button('拒绝方案', 'reject') + '</div>' :
         '<p>当前没有可确认的效果调整。</p>') +
