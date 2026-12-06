@@ -281,7 +281,9 @@ function weekNavigation() {
   const previous = button('上一周', 'week-previous', { focusKey: 'week-previous' });
   const current = button('当前周', 'week-current', { focusKey: 'week-current' });
   const next = button('下一周', 'week-next', { focusKey: 'week-next' });
-  current.classList.toggle('primary', route.week === currentMonday());
+  const isCurrent = route.week === currentMonday();
+  current.classList.toggle('is-current', isCurrent);
+  current.setAttribute('aria-pressed', String(isCurrent));
   add(nav, previous, current, next);
   return nav;
 }
@@ -308,16 +310,16 @@ function courseControl(state: DeskData) {
 
 function taskActions(task: PrepTask, detail = false) {
   const actions = element('div', 'prep-task-actions');
-  add(actions,
-    button('编辑', 'task-edit', { id: task.id, focusKey: `task-edit-${task.id}` }),
-    button('删除', 'task-delete', { id: task.id, className: 'study-action danger', focusKey: `task-delete-${task.id}` }),
-  );
+  add(actions, button('编辑', 'task-edit', { id: task.id, focusKey: `task-edit-${task.id}` }));
   if (detail) {
     add(actions,
       button('上移', 'task-up', { id: task.id, title: '在学习路线中上移', focusKey: `task-up-${task.id}` }),
       button('下移', 'task-down', { id: task.id, title: '在学习路线中下移', focusKey: `task-down-${task.id}` }),
     );
   }
+  const dangerGroup = element('span', 'prep-danger-group');
+  dangerGroup.append(button('删除', 'task-delete', { id: task.id, className: 'study-action danger', focusKey: `task-delete-${task.id}` }));
+  actions.append(dangerGroup);
   return actions;
 }
 
@@ -398,7 +400,7 @@ function renderHome(state: DeskData) {
   const controls = element('div', 'prep-toolbar-controls');
   add(controls, field('学期', termControl(state)), weekNavigation());
   const actions = element('div', 'prep-toolbar-actions');
-  add(actions, button('添加任务', 'task-add', { focusKey: 'task-add-global' }));
+  add(actions, button('添加任务', 'task-add', { className: 'study-action primary', focusKey: 'task-add-global' }));
   add(toolbar, controls, actions);
   wrapper.append(toolbar);
   if (!state.academic.terms.length) {
@@ -467,14 +469,12 @@ function detailTabs() {
 function renderRoutes(state: DeskData, courseId: string) {
   const section = element('section', 'study-card prep-routes-panel');
   const intro = element('div', 'prep-section-heading');
-  add(intro,
-    element('div', '', ''),
-    button('添加任务', 'task-add', { id: courseId, className: 'study-action primary', focusKey: 'task-add-panel' }),
-  );
-  intro.firstElementChild!.append(
+  const introCopy = element('div');
+  add(introCopy,
     element('h2', '', '学习路线'),
-    element('p', 'study-muted', '当前周默认展开；其他任务周可单独展开查看。'),
+    element('p', 'study-muted', '当前周默认展开；其他任务周可单独展开查看，每行可按周快速添加任务。'),
   );
+  intro.append(introCopy);
   section.append(intro);
   const weeks = [...new Set([
     route.week,
@@ -513,7 +513,7 @@ function renderRoutes(state: DeskData, courseId: string) {
 function renderDetail(state: DeskData, courseId: string) {
   const wrapper = element('div', 'prep-view prep-view-detail');
   wrapper.dataset.prepView = 'detail';
-  const backRow = element('div', 'prep-detail-toolbar');
+  const backRow = element('section', 'prep-detail-toolbar study-card');
   add(backRow,
     link('返回课程概览', routeUrl({ courseId: '' }), 'study-action', 'back-home'),
     field('学期', termControl(state)),
@@ -770,7 +770,11 @@ async function runDialogAction(modal: HTMLDialogElement, action: () => Promise<v
 async function deleteTask(id: string) {
   const task = tasksOf(data).find(taskId(id));
   if (!task || taskControlsBusy()) return;
-  if (!confirm(`删除任务“${task.title}”？`)) return;
+  if (!confirm(
+    `对象：备考任务「${task.title}」（${weekLabel(task.week)}）。\n` +
+    '后果：确认后将从当前课程与云端永久移除该任务，且后续重新导入同源计划时不会自动恢复已删除记录。\n\n' +
+    '确认删除此任务？',
+  )) return;
   await commit(state => {
     const list = state.prepTasks ?? [];
     const index = list.findIndex(taskId(id));

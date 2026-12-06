@@ -48,6 +48,8 @@ function safeMime(value: string): string {
 function markdownTable(item: MdNode, depth: number): HTMLElement {
   const scroller = node('div', 'prep-markdown__table');
   scroller.tabIndex = 0;
+  scroller.setAttribute('role', 'region');
+  scroller.setAttribute('aria-label', '数据表格（可左右滚动）');
   const table = node('table');
   const header = table.createTHead();
   const body = table.createTBody();
@@ -183,7 +185,7 @@ function render(state: State, container: HTMLElement): void {
   section.innerHTML =
     '<div class="study-between prep-materials__heading"><div><h2>课程资料</h2>' +
     '<p class="study-muted">文件最大 25 MiB，仅当前登录账号可访问。</p></div>' +
-    '<div class="study-actions"><button class="study-action primary" type="button" ' +
+    '<div class="study-actions"><button class="study-action" type="button" ' +
     'data-prep-action="upload">上传文件</button><button class="study-action" type="button" ' +
     'data-prep-action="add-link">添加链接</button></div></div>';
   section.querySelectorAll<HTMLButtonElement>('button').forEach((item) => { item.disabled = state.busy; });
@@ -214,8 +216,11 @@ function render(state: State, container: HTMLElement): void {
     row.appendChild(info);
 
     const actions = node('div', 'study-actions prep-material__actions');
-    if (item.removing) actions.appendChild(button('继续删除', 'retry-delete', item.id, true));
-    else {
+    if (item.removing) {
+      const dangerGroup = node('span', 'prep-danger-group');
+      dangerGroup.appendChild(button('继续删除', 'retry-delete', item.id, true));
+      actions.appendChild(dangerGroup);
+    } else {
       if (url) {
         const link = node('a', 'study-action', '打开'); link.href = url.href;
         link.target = '_blank'; link.rel = 'noopener noreferrer'; actions.appendChild(link);
@@ -225,7 +230,9 @@ function render(state: State, container: HTMLElement): void {
         else actions.appendChild(button('下载', 'download', item.id));
         if (state.missingId === item.id) actions.appendChild(button('补充缺失文件', 'restore', item.id));
       }
-      actions.append(button('重命名', 'rename', item.id), button('删除', 'delete', item.id, true));
+      const dangerGroup = node('span', 'prep-danger-group');
+      dangerGroup.appendChild(button('删除', 'delete', item.id, true));
+      actions.append(button('重命名', 'rename', item.id), dangerGroup);
     }
     actions.querySelectorAll<HTMLButtonElement>('button').forEach((item) => { item.disabled = state.busy; });
     row.appendChild(actions);
@@ -405,7 +412,9 @@ function showViewer(state: State, container: HTMLElement, item: PrepMaterial,
   const header = node('div', 'study-between prep-materials__viewer-header');
   const actions = node('div', 'study-actions');
   actions.append(button('下载', 'viewer-download'), button('关闭', 'close-viewer'));
-  header.append(node('h2', '', item.name), actions);
+  const titleHeading = node('h2', '', item.name);
+  titleHeading.title = item.name;
+  header.append(titleHeading, actions);
   const content = node('div', 'prep-materials__viewer-content');
   content.dataset.prepReaderContent = '';
   if (kind === 'pdf') {
@@ -506,7 +515,11 @@ function bind(container: HTMLElement, state: State): void {
     else if (action === 'viewer-download' && state.viewer) save(state.viewer.blob, state.viewer.filename);
     else if (action === 'retry-delete') void act(state, container, '正在继续删除…', () => remove(state, id));
     else if (action === 'delete') {
-      if (confirm(`删除“${material(state, id).name}”？`)) void act(state, container, '正在删除…', () => remove(state, id));
+      const target = material(state, id);
+      const copy = target.kind === 'file'
+        ? `对象：课程资料文件「${target.name}」。\n后果：确认后将先标记云端删除，再永久清理云端存储中的文件本体并移除资料记录，删除后无法从云端恢复。\n\n确认删除此资料？`
+        : `对象：外部资料链接「${target.name}」。\n后果：确认后将从当前课程与云端移除该链接记录。\n\n确认删除此链接？`;
+      if (confirm(copy)) void act(state, container, '正在删除…', () => remove(state, id));
     } else if (action === 'download' || action === 'open-pdf' || action === 'read-markdown') {
       void act(state, container, '正在读取文件…', async () => {
         const { item, blob } = await getBytes(state, id);
