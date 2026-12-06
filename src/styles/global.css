@@ -21,7 +21,7 @@ a { color: inherit; text-decoration: none; }
 .header { border-bottom: 1px solid var(--rule); }
 .header-inner, .header-tools, .brand, .desktop-nav, .footer-inner, .footer a, .quiet-link, .button, .eyebrow, .section-heading { display: flex; align-items: center; }
 .header-inner { min-height: 76px; gap: clamp(.65rem, 2vw, 2rem); position: relative; }
-.brand { gap: .65rem; font-family: "Baskervville", Georgia, "Liberation Serif", "Times New Roman", serif; font-weight: 600; letter-spacing: -.045em; font-size: clamp(1.35rem, 2.2vw, 1.7rem); white-space: nowrap; margin-right: auto; }
+.brand { gap: .65rem; min-height: 44px; font-family: "Baskervville", Georgia, "Liberation Serif", "Times New Roman", serif; font-weight: 600; letter-spacing: -.045em; font-size: clamp(1.35rem, 2.2vw, 1.7rem); white-space: nowrap; margin-right: auto; }
 .brand img { width: 31px; height: 31px; }
 .desktop-nav { align-self: stretch; gap: clamp(.4rem, 1.35vw, 1.5rem); }
 .desktop-nav a { display: grid; place-items: center; padding-inline: .45rem; font-size: .87rem; color: var(--secondary); }

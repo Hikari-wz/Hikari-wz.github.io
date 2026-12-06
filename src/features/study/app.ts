@@ -261,7 +261,7 @@ async function saveForm(form: HTMLFormElement) {
       case 'exam': {
         const certainty = (text('certainty') || 'confirmed') as Assessment['certainty'];
         const demote = certainty !== 'confirmed';
-        if (demote && !confirm('改为暂定或未定后，这场考试会退出 Study 的自动阶段与预算试算。继续？')) return;
+        if (demote && !confirm(`对象：校内考试「${text('name') || '未命名考试'}」。\n后果：改为${certainty === 'tentative' ? '暂定' : '未定'}后将保留在学业日程，但会退出 Study 的自动学习阶段与预算试算。\n\n确认更改日期状态？`)) return;
         const exam: Exam = {
           id: key || crypto.randomUUID(), name: text('name'), subjectId: text('subjectId'), day: text('day'),
           start: text('start'), end: text('end'), importance: text('importance') as Exam['importance'],
@@ -310,7 +310,7 @@ async function saveForm(form: HTMLFormElement) {
           time: text('time'), prepare: text('prepare'), required: fields.has('required'),
         };
         const formal = row.kind === 'exam' && row.certainty === 'confirmed';
-        if (formal && !confirm('转为正式考试会影响 Study 后续自动阶段和预算试算。继续？')) return;
+        if (formal && !confirm(`对象：考核事项「${row.title}」。\n后果：确认正式日期后将关联为 Study 正式考试，影响后续自动学习阶段判定与预算试算。\n\n确认转为正式考试？`)) return;
         await commit(state => {
           const original = state.academic.assessments.find(item => item.id === key);
           requireCurrent(original, data.academic.assessments.find(item => item.id === key));
@@ -441,7 +441,7 @@ async function action(button: HTMLButtonElement) {
     case 'export': downloadBackup(await repository.read()); notify('备份文件已生成。'); return;
     case 'import': if (cloudEnabled) { location.assign('/desk/data/'); return; } container.querySelector<HTMLInputElement>('#study-backup-file')?.click(); return;
     case 'reset-ratios':
-      if (!confirm('恢复五个学习阶段的默认比例和 10% 机动时间？已保存的周预算继续使用原快照。')) return;
+      if (!confirm('对象：五个学习阶段的默认三轨比例与 10% 机动时间。\n后果：将覆盖当前阶段比例与机动时间设置（保存设置后生效；已保存的历史周预算继续使用原快照）。\n\n确认恢复默认设置？')) return;
       await commit(state => {
         requireCurrent(state.settings, data.settings);
         const defaults = defaultSettings();
@@ -449,8 +449,10 @@ async function action(button: HTMLButtonElement) {
         state.settings.buffer = defaults.buffer;
       }, '已恢复默认比例与机动时间。');
       break;
-    case 'delete-assessment':
-      if (!confirm('删除这条考核或任务？')) return;
+    case 'delete-assessment': {
+      const target = data.academic.assessments.find(row => row.id === key);
+      const label = target ? `${target.title}${target.day ? `（${target.day}）` : ''}` : '该考核或任务';
+      if (!confirm(`对象：考核/任务「${label}」。\n后果：确认后将从当前学业日程永久删除，无法撤销。\n\n确认删除这条事项？`)) return;
       await commit(state => {
         const item = state.academic.assessments.find(row => row.id === key);
         requireCurrent(item, data.academic.assessments.find(row => row.id === key));
@@ -458,14 +460,18 @@ async function action(button: HTMLButtonElement) {
         state.academic.assessments = state.academic.assessments.filter(row => row.id !== key);
       }, '事项已删除。');
       break;
-    case 'delete-exam':
-      if (!confirm('删除这场考试？')) return;
+    }
+    case 'delete-exam': {
+      const target = data.exams.find(item => item.id === key);
+      const label = target ? `${target.name}（${target.day}）` : '该考试';
+      if (!confirm(`对象：考试「${label}」。\n后果：确认后将永久删除这场考试，并立即重算 Study 当前学习阶段与周预算试算，无法撤销。\n\n确认删除这场考试？`)) return;
       await commit(state => {
         requireCurrent(state.exams.find(item => item.id === key), data.exams.find(item => item.id === key));
         state.exams = state.exams.filter(exam => exam.id !== key);
       }, '考试已删除。');
       if (examId === key) examId = '';
       break;
+    }
     case 'complete-exam':
     case 'cancel-exam':
       await commit(state => {
@@ -476,14 +482,18 @@ async function action(button: HTMLButtonElement) {
         exam.closedAt = exam.status === 'completed' ? Date.now() : undefined;
       }, '考试状态已更新，当前阶段已重新计算。');
       break;
-    case 'delete-session':
-      if (!confirm('删除这条学习记录？相关统计会立即更新。')) return;
+    case 'delete-session': {
+      const target = data.sessions.find(item => item.id === key);
+      const subject = target ? data.subjects.find(item => item.id === target.subjectId)?.name ?? '未知科目' : '';
+      const label = target ? `${subject} · ${target.day} · ${target.minutes} 分钟` : '该学习记录';
+      if (!confirm(`对象：学习记录「${label}」。\n后果：确认后将永久删除该条记录，本周投入与历史统计会立即重算且无法撤销。\n\n确认删除这条学习记录？`)) return;
       await commit(state => {
         requireCurrent(state.sessions.find(item => item.id === key), data.sessions.find(item => item.id === key));
         state.sessions = state.sessions.filter(session => session.id !== key);
       }, '学习记录已删除。');
       if (sessionId === key) sessionId = '';
       break;
+    }
     case 'archive':
     case 'move-up':
     case 'move-down':
@@ -529,14 +539,18 @@ async function action(button: HTMLButtonElement) {
       }
       break;
     }
-    case 'discard-timer':
-      if (!confirm('放弃本次计时？')) return;
+    case 'discard-timer': {
+      const target = data.timer?.id === key ? data.timer : undefined;
+      const subject = target ? data.subjects.find(item => item.id === target.subjectId)?.name ?? '未知科目' : '当前计时';
+      const mins = target ? Math.max(0, Math.round(timerMs(target, Date.now()) / 60_000)) : 0;
+      if (!confirm(`对象：正在进行的计时「${subject}（已计约 ${mins} 分钟）」。\n后果：确认后将丢弃本次计时状态，已计时间不会记入学习记录且无法恢复。\n\n确认放弃本次计时？`)) return;
       await commit(state => {
         if (state.timer?.id !== key) throw new Error('该计时已在另一个窗口结束。');
         requireCurrent(state.timer, data.timer);
         state.timer = null;
       }, '本次计时已放弃。');
       break;
+    }
     default: return;
   }
   render();
@@ -548,8 +562,8 @@ async function handleImport(file: File) {
   const before = await repository.read();
   showDialog('恢复本地备份', `<p>备份包含 ${restored.sessions.length} 条学习记录、${restored.exams.length} 场考试、${restored.plans.length} 份周计划和 ${restored.reviews.length} 份复盘。恢复后将覆盖本浏览器的 Study 和 Academic 数据（含 ${restored.academic.terms.length} 个学期）。备份中${restored.timer ? '有' : '没有'}未结算计时。可以先导出当前数据。</p>
     <div class="study-actions"><button class="study-action" type="button" data-action="backup-before">先导出当前数据</button>
-    <button class="study-action danger" type="button" data-action="confirm-restore">确认覆盖并恢复</button>
-    <button class="study-action" type="button" data-action="close-dialog">取消</button></div>`);
+    <button class="study-action" type="button" data-action="close-dialog">取消</button>
+    <span class="study-danger-group"><button class="study-action danger" type="button" data-action="confirm-restore">确认覆盖并恢复</button></span></div>`);
   dialog?.querySelector('[data-action="backup-before"]')?.addEventListener('click', () => {
     try { downloadBackup(before); }
     catch (error) { report(error); }
