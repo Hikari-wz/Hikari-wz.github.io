@@ -9,6 +9,7 @@ const MARKDOWN_TEXT_LIMIT = 1024 * 1024;
 const parser = unified().use(remarkParse).use(remarkGfm);
 interface Context {
   termId: string; courseId: string; onError: (error: unknown) => void; read: () => PrepMaterial[];
+  mountTimer: (host: HTMLElement) => () => void;
   update: (mutate: (data: DeskData) => void) => Promise<WriteOutcome>;
 }
 interface MdNode {
@@ -414,7 +415,8 @@ function showViewer(state: State, container: HTMLElement, item: PrepMaterial,
   actions.append(button('下载', 'viewer-download'), button('关闭', 'close-viewer'));
   const titleHeading = node('h2', '', item.name);
   titleHeading.title = item.name;
-  header.append(titleHeading, actions);
+  const timer = node('div');
+  header.append(titleHeading, actions, timer);
   const content = node('div', 'prep-materials__viewer-content');
   content.dataset.prepReaderContent = '';
   if (kind === 'pdf') {
@@ -427,7 +429,10 @@ function showViewer(state: State, container: HTMLElement, item: PrepMaterial,
     content.appendChild(markdownDocument(text));
   }
   dialog.append(header, content);
+  container.appendChild(dialog);
+  const unmountTimer = state.context.mountTimer(timer);
   dialog.addEventListener('close', () => {
+    unmountTimer();
     closeViewer(state);
     dialog.remove();
     if (container.isConnected) {
@@ -437,7 +442,6 @@ function showViewer(state: State, container: HTMLElement, item: PrepMaterial,
       )?.focus();
     }
   }, { once: true });
-  container.appendChild(dialog);
   dialog.showModal();
   container.querySelector('.prep-materials__status')?.remove();
 }

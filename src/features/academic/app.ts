@@ -1,3 +1,4 @@
+import { createTimerBar } from '../desk/timer-bar.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { cloudEnabled } from '../desk/client.ts';
 import { channelName, exportBackupBlob, importBackupFile, openStudyRepository, requireCurrent, same, type StudyRepository } from '../study/storage.ts';
@@ -22,6 +23,8 @@ let inspect = '';
 let reportWeek = '';
 let closed = false;
 let prefill = '';
+let prefillSession = '';
+let timerBar: ReturnType<typeof createTimerBar> | undefined;
 let editing = '';
 let preview: ReturnType<typeof review>['preview'];
 let dirty = false;
@@ -63,6 +66,7 @@ function focusFields(choice: HTMLSelectElement) {
 }
 
 function render(reset = false) {
+  timerBar?.sync(data);
   const keep = reset ? [] : [...content.querySelectorAll<HTMLDetailsElement>('details[data-keep][open]')].map(item => item.dataset.keep);
   const term = termOf(data);
   const now = Date.now();
@@ -75,7 +79,7 @@ function render(reset = false) {
     switch (view) {
       case 'home': content.innerHTML = home(data, term, now); break;
       case 'courses': content.innerHTML = courses(data, term, now); break;
-      case 'results': content.innerHTML = results(data, term, clock().day, prefill, editing); break;
+      case 'results': content.innerHTML = results(data, term, clock().day, prefill, editing, prefillSession); break;
       case 'review': {
         const report = review(data, term, reportWeek || monday(clock().day), now, closed);
         content.innerHTML = report.html;
@@ -360,6 +364,7 @@ async function save(form: HTMLFormElement) {
     go('courses');
   } else if (kind === 'result') {
     prefill = read('subjectId');
+    prefillSession = '';
     editing = '';
     render();
   } else render();
@@ -369,6 +374,8 @@ async function action(button: HTMLButtonElement) {
   const kind = button.dataset.action;
   const id = button.dataset.id ?? '';
   if (kind === 'retry') return initialize();
+  if (kind === 'timer-current') return timerBar?.focusCurrent();
+  if (kind === 'timer-start') return timerBar?.start(button, id);
   if (button.dataset.view) {
     if (allowDiscard()) {
       if (button.dataset.view === 'home') inspect = '';
@@ -386,6 +393,7 @@ async function action(button: HTMLButtonElement) {
   if (kind === 'import') return content.querySelector<HTMLInputElement>('[data-backup-file]')?.click();
   if (kind === 'result-course' || kind === 'edit-result') {
     prefill = kind === 'result-course' ? id : '';
+    prefillSession = '';
     editing = kind === 'edit-result' ? id : '';
     go('results');
     return;
@@ -490,7 +498,7 @@ root.addEventListener('submit', event => {
   }
   void run(() => save(form));
 });
-root.addEventListener('input', event => {
+content.addEventListener('input', event => {
   if ((event.target as HTMLElement).closest('form')) dirty = true;
 });
 root.addEventListener('change', event => {
@@ -584,6 +592,26 @@ async function initialize(recovery?: DeskData) {
     opened = await openStudyRepository(recovery);
     data = await opened.read();
     repository = opened;
+    timerBar ??= createTimerBar(root, content, {
+      repository: () => repository,
+      onChange: latest => {
+        if (dirty) {
+          pending = true;
+          return;
+        }
+        data = latest;
+        render();
+      },
+    });
+    const params = new URLSearchParams(location.search);
+    if (params.get('view') === 'results') {
+      view = 'results';
+      const subject = params.get('subject');
+      const term = currentTerm(data);
+      prefill = data.subjects.find(item => item.id === subject && item.track === 'school')?.id ?? '';
+      prefillSession = term && !term.archived ? data.sessions.find(item => item.id === params.get('session') &&
+        item.subjectId === prefill && inTerm(item.day, term) && item.day <= clock().day)?.id ?? '' : '';
+    }
     notify(recovery ? '完整备份已恢复。损坏的本地快照已保留。' : '');
     render();
     if (!channel && typeof BroadcastChannel === 'function') {

@@ -1,3 +1,4 @@
+import { createTimerBar } from '../desk/timer-bar.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { cloudEnabled } from '../desk/client.ts';
 import { inTerm, type Assessment, type DeskData } from '../academic/model.ts';
@@ -12,8 +13,8 @@ import {
 import { targetsOf } from './statistics.ts';
 import { localClock, monday, shiftDay, validDay, validTimezone } from './time.ts';
 import {
-  allocationText, budgetPreview, history, overview, planView, qualityOptions, recordsView, reviewView, sessionForm,
-  settingsView, stageText, subjectOptions, timerText, type RecordFilters,
+  allocationText, budgetPreview, history, overview, planView, qualityOptions, recordsView, reviewView,
+  settingsView, stageText, subjectOptions, timerCard, timerText, type RecordFilters,
 } from './views.ts';
 import { setupOffline } from './offline.ts';
 
@@ -26,6 +27,7 @@ type View = typeof views[number];
 let active: View = location.hash === '#study-exams' ? 'plan' : 'overview';
 let data: DeskData;
 let repository: StudyRepository;
+let timerBar: ReturnType<typeof createTimerBar> | undefined;
 let legacySnapshot: StudyData | undefined;
 let week = '';
 let reviewWeek = '';
@@ -37,6 +39,7 @@ let renderedMinute = '';
 let busy = false;
 let dialog: HTMLDialogElement | undefined;
 let pendingRefresh = false;
+let draftForm: HTMLFormElement | undefined;
 let channel: BroadcastChannel | undefined;
 const now = () => localClock(Date.now(), data.settings.timezone);
 const currentWeek = () => monday(now().day);
@@ -89,6 +92,7 @@ function render() {
     content.setAttribute('aria-busy', 'false');
     return;
   }
+  timerBar?.sync(data);
   const open = [...content.querySelectorAll<HTMLDetailsElement>('details[data-keep][open]')].map(item => item.dataset.keep);
   const time = now();
   renderedMinute = `${time.day}:${time.minute}`;
@@ -204,22 +208,15 @@ async function saveForm(form: HTMLFormElement) {
   const fields = new FormData(form);
   const key = form.dataset.value ?? '';
   const text = (name: string) => read(fields, name).trim();
-  const session = form.dataset.form === 'session' || form.dataset.form === 'finish-timer';
-  if (session) {
-    const finishing = form.dataset.form === 'finish-timer';
+  if (form.dataset.form === 'session') {
     const day = text('day');
     if (!validDay(day) || day > now().day) throw new Error('学习日期必须是今天或更早。');
     const record: Session = {
       id: key || crypto.randomUUID(), day, subjectId: text('subjectId'),
-      minutes: integer(fields, 'minutes'), quality: text('quality'), note: data.sessions.find(item => item.id === key)?.note ?? '',
+      minutes: integer(fields, 'minutes'), quality: text('quality'), note: text('note'),
     };
     await commit(state => {
-      if (finishing) {
-        if (!state.timer || state.timer.id !== key) throw new Error('该计时已在另一个窗口结束。');
-        requireCurrent(state.timer, data.timer);
-        record.subjectId = state.timer.subjectId;
-        state.timer = null;
-      } else if (key) {
+      if (key) {
         requireCurrent(state.sessions.find(item => item.id === key), data.sessions.find(item => item.id === key));
       }
       replace(state.sessions, item => item.id === record.id, record);
@@ -229,13 +226,8 @@ async function saveForm(form: HTMLFormElement) {
   } else {
     switch (form.dataset.form) {
       case 'timer': {
-        const instant = Date.now();
-        await commit(state => {
-          if (state.timer) throw new Error('已有一项活动计时。');
-          const subject = state.subjects.find(item => item.id === text('subjectId') && !item.archived);
-          if (!subject) throw new Error('请选择一个当前可用的科目或项目。');
-          state.timer = { id: crypto.randomUUID(), day: localClock(instant, state.settings.timezone).day, subjectId: subject.id, startedAt: instant, elapsedMs: 0, runningSince: instant };
-        }, '计时已开始。');
+        const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+        await timerBar?.start(submit, text('subjectId'));
         break;
       }
       case 'plan': {
@@ -430,6 +422,7 @@ async function action(button: HTMLButtonElement) {
       return;
     }
     case 'quick-minute':
+      draftForm = button.form ?? undefined;
       (button.form?.elements.namedItem('minutes') as HTMLInputElement).value = key;
       return;
     case 'record-page':
@@ -518,26 +511,10 @@ async function action(button: HTMLButtonElement) {
     case 'pause-timer':
     case 'resume-timer':
     case 'finish': {
-      const finishing = button.dataset.action === 'finish';
-      const instant = Date.now();
-      await commit(state => {
-        if (state.timer?.id !== key) throw new Error('该计时已在另一个窗口结束。');
-        requireCurrent(state.timer, data.timer);
-        const timer = state.timer;
-        if (timer.runningSince !== null && button.dataset.action !== 'resume-timer') {
-          timer.elapsedMs = timerMs(timer, instant);
-          timer.runningSince = null;
-        } else if (timer.runningSince === null && button.dataset.action === 'resume-timer') {
-          timer.runningSince = Math.max(timer.startedAt, instant);
-        }
-      }, finishing ? '计时已暂停，请核对记录时长。' : '计时状态已保存。');
-      if (finishing) {
-        const minutes = Math.max(1, Math.round(timerMs(data.timer!, instant) / 60_000));
-        render();
-        showDialog('结束并保存', sessionForm(data, now(), undefined, Math.min(minutes, 1440)));
-        return;
-      }
-      break;
+      if (data.timer?.id !== key) return;
+      const action = button.dataset.action;
+      await timerBar?.act(button, action === 'finish' ? 'finish' : action === 'pause-timer' ? 'pause' : 'resume', data.timer);
+      return;
     }
     case 'discard-timer': {
       const target = data.timer?.id === key ? data.timer : undefined;
@@ -665,6 +642,8 @@ container.addEventListener('change', event => {
 
 container.addEventListener('input', event => {
   const control = event.target as HTMLInputElement;
+  const form = control.form;
+  if (form && content.contains(form) && form.dataset.form && !['filter', 'timer'].includes(form.dataset.form)) draftForm = form;
   if (control.form?.dataset.form === 'plan' && control.name !== 'focus') previewPlan(control.form);
 });
 
@@ -683,7 +662,7 @@ function updateClock() {
   const warning = document.getElementById('study-timer-long');
   if (warning && data.timer) warning.hidden = timerMs(data.timer, Date.now()) < 14_400_000;
   const time = now();
-  if (busy || dialog?.open || renderedMinute === `${time.day}:${time.minute}`) return;
+  if (busy || container.querySelector('dialog[open]') || renderedMinute === `${time.day}:${time.minute}`) return;
   if (active === 'overview') {
     render();
   } else if (active === 'plan') {
@@ -695,17 +674,17 @@ function updateClock() {
 }
 
 async function refresh() {
-  if (!repository || busy || dialog?.open) {
+  if (!repository || busy || container.querySelector('dialog[open]')) {
     pendingRefresh = true;
     return;
   }
-  if (document.activeElement?.closest('form')) {
+  if (draftForm?.isConnected || document.activeElement?.closest('form')) {
     pendingRefresh = true;
     return;
   }
   pendingRefresh = false;
   const next = await repository.read();
-  if (busy || dialog?.open || document.activeElement?.closest('form')) {
+  if (busy || container.querySelector('dialog[open]') || draftForm?.isConnected || document.activeElement?.closest('form')) {
     pendingRefresh = true;
     return;
   }
@@ -720,6 +699,23 @@ try {
   await prepareDesk(container, content);
   repository = await openStudyRepository();
   data = await repository.read();
+  timerBar = createTimerBar(container, content, {
+    repository: () => repository,
+    localBar: false,
+    notify,
+    onChange: latest => {
+      if (draftForm?.isConnected) {
+        // Keep the edit snapshot used for optimistic checks and refresh only the timer card.
+        data = { ...data, timer: latest.timer };
+        const card = content.querySelector('#study-timer');
+        if (card) card.outerHTML = timerCard(data);
+        pendingRefresh = true;
+        return;
+      }
+      data = latest;
+      render();
+    },
+  });
   if (typeof BroadcastChannel === 'function') {
     channel = new BroadcastChannel(channelName);
     channel.addEventListener('message', () => void refresh().catch(report));
@@ -730,7 +726,8 @@ try {
   });
   setInterval(() => {
     updateClock();
-    if (pendingRefresh && !document.hidden && !busy && !dialog?.open && !document.activeElement?.closest('form')) {
+    if (pendingRefresh && !document.hidden && !busy && !container.querySelector('dialog[open]') &&
+      !draftForm?.isConnected && !document.activeElement?.closest('form')) {
       void refresh().catch(report);
     }
   }, 1000);

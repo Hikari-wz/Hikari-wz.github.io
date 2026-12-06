@@ -274,23 +274,30 @@ function subjectFields(data: StudyData, subject?: Subject) {
     select('科目或项目', 'subjectId', subjectOptions(data, track, subject?.id), true));
 }
 
-export function sessionForm(data: StudyData, now: LocalTime, session?: Session, timerMinutes?: number) {
-  const timer = data.timer;
-  const finish = timerMinutes !== undefined;
-  const chosen = data.subjects.find(subject => subject.id === (finish ? timer?.subjectId : session?.subjectId));
-  const date = session?.day ?? (finish ? timer?.day : undefined) ?? now.day;
-  return form(finish ? 'finish-timer' : 'session', `
-    ${finish && timerMinutes >= 240 ? '<div class="study-callout caution">这次计时已达 4 小时。请核对时长，把离开、休息与等待的时间扣除后再保存。</div>' : ''}
-    ${finish ? `<p>${e(chosen?.name ?? '')} · 默认按开始日期记入，日期和时长都可以修改。</p>` : subjectFields(data, chosen)}
+export function sessionForm(data: StudyData, now: LocalTime, session?: Session, settlement?: { minutes: number; note: string }) {
+  const timer = settlement ? data.timer : null;
+  const chosen = data.subjects.find(subject => subject.id === (timer?.subjectId ?? session?.subjectId));
+  const date = session?.day ?? timer?.day ?? now.day;
+  const subjects = data.subjects.filter(subject => !subject.archived || subject.id === chosen?.id);
+  const controls = `
+    ${settlement && settlement.minutes >= 240 ? '<p class="study-callout caution">计时已达 4 小时，请核对实际投入。</p>' : ''}
+    ${settlement ? select('科目或项目', 'subjectId', subjects.map(subject =>
+      option(subject.id, subject.name + (subject.archived ? '（已归档）' : ''), chosen?.id ?? '')).join(''), true) : subjectFields(data, chosen)}
     ${fields(dateInput('学习日期', 'day', date > now.day ? now.day : date, now.day),
-      numberInput('实际时长（分钟）', 'minutes', session?.minutes ?? timerMinutes ?? 30, 1, 1440))}
-    ${!finish ? actions(...[15, 30, 45, 60, 90, 120].map(minutes => button(`${minutes} 分`, 'quick-minute', '', String(minutes)))) : ''}
-    <details ${session?.quality || session?.note ? 'open' : ''}><summary>质量与成果（可选）</summary>
+      numberInput('实际时长（分钟）', 'minutes', session?.minutes ?? settlement?.minutes ?? 30, 1, 1440))}
+    ${settlement ? '' : actions(...[15, 30, 45, 60, 90, 120].map(minutes => button(`${minutes} 分`, 'quick-minute', '', String(minutes))))}
+    <details ${settlement || session?.quality || session?.note ? 'open' : ''}><summary>质量与成果（可选）</summary>
       ${select('质量或进展', 'quality', qualityOptions(chosen?.track ?? 'school', session?.quality))}
-      ${session?.note ? '<p class="study-note">' + e(session.note) + '</p>' : ''}</details>
-    ${actions(submit(finish ? '保存计时记录' : session ? '保存修改' : '保存学习记录'),
-      ...(session || finish ? [button(finish ? '返回计时' : '取消编辑', finish ? 'close-dialog' : 'record')] : []))}
-  `, finish ? timer?.id : session?.id);
+      ${textarea('成果或备注（可选）', 'note', session?.note ?? settlement?.note)}</details>`;
+  if (settlement) return form('finish-timer', `<fieldset class="workbench-timer-fields" data-timer-fields>
+    ${controls}
+    <fieldset class="workbench-timer-tasks" data-timer-tasks hidden><legend>同时完成备考任务（可选）</legend></fieldset>
+    ${actions(submit('保存计时记录'),
+      '<button class="study-action" type="submit" data-timer-result hidden>保存并去录入成果</button>',
+      '<button class="study-action" type="button" data-timer-cancel>返回计时</button>')}
+    </fieldset>`, timer?.id);
+  return form('session', controls + actions(submit(session ? '保存修改' : '保存学习记录'),
+    ...(session ? [button('取消编辑', 'record')] : [])), session?.id);
 }
 
 export function timerText(data: StudyData, now: number) {
@@ -367,9 +374,9 @@ function statistics(data: StudyData, now: LocalTime, selectedWeek: string) {
       ${outcomes(data, stats.sessions, stats.sessions.length)}</details></section>`;
 }
 
-export function recordsView(data: StudyData, now: LocalTime, filter: RecordFilters, editing?: Session) {
+export function timerCard(data: StudyData) {
   const timer = data.timer;
-  const timerCard = `<section class="study-card" id="study-timer" tabindex="-1"><h2>正向计时器</h2>
+  return `<section class="study-card" id="study-timer" tabindex="-1"><h2>正向计时器</h2>
     <span class="study-time" id="study-timer-clock">${timerText(data, Date.now())}</span>
     ${timer ? `<p>${e(subjectName(data, timer.subjectId))} · ${timer.runningSince === null ? '已暂停' : '进行中'}</p>
       <p class="study-callout caution" id="study-timer-long" ${timerMs(timer, Date.now()) < 14_400_000 ? 'hidden' : ''}>计时已达 4 小时，保存前请核对实际投入。</p>
@@ -377,10 +384,13 @@ export function recordsView(data: StudyData, now: LocalTime, filter: RecordFilte
         button('结束并保存', 'finish', 'primary', timer.id), dangerGroup(button('放弃', 'discard-timer', 'danger', timer.id)))}`
     : form('timer', subjectFields(data) + actions(submit('开始计时')))}
     ${muted(cloudEnabled ? '休息、上课与等待 AI 时可以暂停。计时状态会同步到同一账号，离线时暂存在此设备等待同步。' : '休息、上课与等待 AI 时可以暂停。计时状态会保存在此设备。')}</section>`;
+}
+
+export function recordsView(data: StudyData, now: LocalTime, filter: RecordFilters, editing?: Session) {
   const quick = `<section class="study-card" id="study-record" tabindex="-1"><h2>${editing ? '编辑学习记录' : '快速补录'}</h2>
     ${sessionForm(data, now, editing)}</section>`;
   const week = monday(now.day);
-  return columns(timerCard + quick + history(data, now, filter),
+  return columns(timerCard(data) + quick + history(data, now, filter),
     card('每周复盘', `<p>${weekLabel(filter.week || week)}</p>${actions(button('打开周复盘', 'review', '', filter.week || week))}`) +
     statistics(data, now, filter.week), 'study-overview');
 }
