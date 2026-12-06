@@ -22,6 +22,17 @@
 .academic-progress { margin: 0; padding: 0; list-style: none; }
 .academic-progress .study-between > * { min-width: 0; }
 .academic-progress small { display: block; }
-.academic [hidden] { display: none !important; }
+/* Temporary until Phase 3 switches Academic course bars to single-color --button green. */
+.academic [data-track="school"] { --track: #275e9b; }
+.academic [data-track="self"] { --track: #31664d; }
+.academic [data-track="project"] { --track: #724a88; }
+:root[data-theme="dark"] .academic [data-track="school"] { --track: #a0c7ff; }
+:root[data-theme="dark"] .academic [data-track="self"] { --track: #a5d6ae; }
+:root[data-theme="dark"] .academic [data-track="project"] { --track: #e1b5ee; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .academic [data-track="school"] { --track: #a0c7ff; }
+  :root:not([data-theme="light"]) .academic [data-track="self"] { --track: #a5d6ae; }
+  :root:not([data-theme="light"]) .academic [data-track="project"] { --track: #e1b5ee; }
+}
 .academic :is(input, select, textarea) { min-width: 0; max-width: 100%; }
 .academic input[type="checkbox"] { width: auto; }
