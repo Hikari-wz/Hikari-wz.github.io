@@ -3,30 +3,251 @@ import Site from '@/layouts/Site.astro';
 import '@/styles/workbench.css';
 ---
 <Site title="数据中心" description="私人学习数据的登录、迁移、同步与备份。" viewportFit>
-  <div class="workbench" id="desk-data">
-    <header class="study-header"><div><a href="/desk/">Desk</a><h1>数据中心</h1></div></header>
-    <section class="study-card" id="legacy"><h2>保留旧数据</h2>
-      <p>每个浏览器和主屏幕 App 的存储相互隔离。请分别在原环境导出，再在此逐份导入。原始数据不会自动删除。</p>
-      <button class="study-action" type="button" data-raw>导出当前浏览器原始旧数据</button>
-      <p role="status" data-raw-status></p>
-    </section>
+  <div class="workbench data-center" id="desk-data">
+    <header class="study-header data-header">
+      <div>
+        <a class="study-breadcrumb" href="/desk/" lang="en"><span aria-hidden="true">←&nbsp;</span>Desk</a>
+        <h1>数据中心</h1>
+        <p class="data-lead">管理当前账户的学习数据，在原设备与云端之间核对、备份与迁移。</p>
+      </div>
+    </header>
+
     <div data-content>
-      <section class="study-card"><h2>备份与迁移</h2>
-        <p>先保存各来源原始备份，再选择文件预览。支持旧 v1/v2 备份、原始备份和云端备份。完整备份包含备考任务与资料元数据；资料文件本体需在备考资料视图另行下载。遇到冲突须逐项选择。</p>
-        <label class="study-field">选择一个来源<input type="file" accept="application/json,.json" data-source /></label>
-        <div data-preview></div>
-        <div class="study-actions">
-          <button class="study-action" type="button" data-cloud-export>导出完整云端备份</button>
-          <button class="study-action" type="button" data-outbox>导出缓存与待同步队列</button>
-          <button class="study-action" type="button" data-retry>重试同步</button>
+      <p class="study-status data-message" role="status" data-message></p>
+
+      <section class="data-chapter" id="archives">
+        <header>
+          <h2>备份来源</h2>
+          <p lang="en">Archives</p>
+        </header>
+        <div>
+          <p class="study-callout caution data-attention-banner" data-attention-banner hidden>
+            当前存在未确认同步的本机数据或同步异常。请优先保存「本设备的缓存与待同步队列」，不要清理当前浏览器数据，再在下方「同步与恢复」处理。
+          </p>
+          <div class="data-item" data-cloud-row>
+            <div>
+              <h3>当前账户的云端快照</h3>
+              <p>包含云端已确认的学习记录、备考任务、资料元数据和删除标记。资料附件本体需在备考资料页逐份下载，本机未同步修改请另存队列。</p>
+            </div>
+            <button class="study-action primary" type="button" data-cloud-export>导出完整云端备份</button>
+          </div>
+          <div class="data-item" data-outbox-row>
+            <div>
+              <h3>本设备的缓存与待同步队列</h3>
+              <p>保存当前账户留在这台设备上的本地缓存和待同步操作。同步异常或清理浏览器前请先导出，可作为来源文件在下方逐项预览合并。</p>
+            </div>
+            <button class="study-action" type="button" data-outbox>导出缓存与待同步队列</button>
+          </div>
         </div>
-        <details><summary>处理被阻止的待同步操作</summary><p>先导出缓存与待同步队列，再放弃本设备的待同步修改。随后可把导出文件作为来源合并，逐项处理冲突。</p>
-          <button class="study-action danger" type="button" data-discard>导出并放弃待同步修改</button>
-        </details>
-        <p role="status" data-message></p>
       </section>
-      <p><a href="/desk/study/">学习工作台</a> · <a href="/desk/academic/">学业中心</a></p>
+
+      <section class="data-chapter" id="migration">
+        <header>
+          <h2>迁移与合并</h2>
+          <p lang="en">Migration</p>
+        </header>
+        <div>
+          <p class="data-chapter-lead">
+            逐份选择旧版备份、原浏览器旧数据、云端备份或本机队列文件。先在下方预览新增、重复、删除和冲突，再决定写入当前账户；云端模式不会整库覆盖。
+          </p>
+          <label class="study-field data-source-field">
+            <span>选择一个来源文件 <small>JSON · 最大 64 MiB</small></span>
+            <input type="file" accept="application/json,.json" data-source />
+          </label>
+          <div class="data-preview" data-preview></div>
+        </div>
+      </section>
+
+      <section class="data-chapter" id="recovery">
+        <header>
+          <h2>同步与恢复</h2>
+          <p lang="en">Recovery</p>
+        </header>
+        <div>
+          <div class="data-item">
+            <div>
+              <h3>重新读取并重试同步</h3>
+              <p>重新核对当前账户的云端状态，并尝试把这台设备上的待同步修改提交到云端。</p>
+            </div>
+            <button class="study-action" type="button" data-retry>重试同步</button>
+          </div>
+          <div class="data-risk">
+            <details>
+              <summary>处理被阻止的待同步操作</summary>
+              <p>
+                <strong>危险操作（对象：本设备待同步队列）：</strong>
+                执行前会先自动导出当前队列备份，待你二次确认后清除这台设备上的待同步修改并重新读取云端。要恢复其中的修改，请务必保留刚导出的队列文件，再从上方「迁移与合并」预览导入。
+              </p>
+              <div class="study-actions data-risk-actions">
+                <button class="study-action danger" type="button" data-discard>导出并放弃待同步修改</button>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
     </div>
+
+    <section class="data-chapter" id="legacy">
+      <header>
+        <h2>原浏览器旧数据</h2>
+        <p lang="en">Local archive</p>
+      </header>
+      <div>
+        <div class="data-item">
+          <div>
+            <h3>当前浏览器的历史本地记录</h3>
+            <p>未启用云端前的旧记录保存在本机浏览器中；浏览器与主屏幕 App 分开保存。请在每个原环境分别导出，只读导出不会删除原始记录，未登录或离线时均可使用。</p>
+          </div>
+          <button class="study-action" type="button" data-raw>导出当前浏览器原始旧数据</button>
+        </div>
+        <p class="data-raw-status" role="status" data-raw-status></p>
+      </div>
+    </section>
+
+    <nav class="data-nav" aria-label="返回工作台">
+      <a class="workbench-text-action" href="/desk/study/">学习工作台<span aria-hidden="true">&nbsp;→</span></a>
+      <a class="workbench-text-action" href="/desk/academic/">学业中心<span aria-hidden="true">&nbsp;→</span></a>
+    </nav>
   </div>
 </Site>
 <script>import '@/features/desk/data-app.ts';</script>
+<style>
+  .data-header { margin-bottom: 1.35rem; }
+  .data-header .study-breadcrumb { font-style: italic; }
+  .data-lead { color: var(--secondary); margin-block: .55rem 0; max-width: 44em; }
+  .data-message { margin-bottom: 1rem; }
+
+  .data-chapter {
+    padding: clamp(1.35rem, 3vw, 2.35rem) 0;
+    border-bottom: 1px solid var(--rule);
+    display: grid;
+    grid-template-columns: minmax(10rem, 1fr) minmax(0, 2.25fr);
+    gap: clamp(.9rem, 4vw, 3.8rem);
+    align-items: start;
+  }
+  .data-chapter > header h2 {
+    font: 620 clamp(1.5rem, 2.4vw, 1.95rem)/1.35 var(--serif);
+    margin: 0;
+  }
+  .data-chapter > header p {
+    font: italic 1rem var(--serif);
+    color: var(--muted);
+    margin: .3rem 0 0;
+  }
+  .data-chapter-lead { color: var(--secondary); margin: 0 0 1rem; }
+
+  .data-attention-banner { margin: 0 0 1rem; font-size: .92rem; }
+  .data-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: .65rem 1.25rem;
+    padding: 1rem 0;
+    border-top: 1px solid var(--rule);
+  }
+  .data-item:first-child,
+  .data-attention-banner[hidden] + .data-item {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .data-item:last-child { padding-bottom: 0; }
+  .data-item h3 { font: 650 1.02rem/1.55 var(--sans); margin: 0; }
+  .data-item p { font-size: .92rem; color: var(--secondary); margin: .25rem 0 0; }
+
+  .data-center[data-sync-attention] [data-outbox-row] {
+    border-inline-start: 3px solid var(--accent);
+    padding-inline-start: .95rem;
+  }
+
+  .data-source-field > span {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: .2rem .65rem;
+  }
+  .data-source-field input[type="file"] { padding: .48rem .65rem; }
+
+  .data-preview:empty { display: none; }
+  .data-preview {
+    margin-top: 1.25rem;
+    padding-top: 1.15rem;
+    border-top: 1px solid var(--rule);
+    display: grid;
+    gap: .85rem;
+  }
+  .data-preview :global(.data-preview-title) {
+    font: 650 1.05rem/1.45 var(--sans);
+    margin: 0;
+  }
+  .data-preview :global(.data-preview-summary),
+  .data-preview :global(.data-preview-note) {
+    margin: 0;
+    font-size: .92rem;
+    color: var(--secondary);
+  }
+  .data-preview :global(.data-conflict) {
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+    background: var(--surface);
+    padding: .35rem .85rem .75rem;
+  }
+  .data-preview :global(.data-conflict > summary) {
+    font-weight: 620;
+    overflow-wrap: anywhere;
+  }
+  .data-preview :global(.data-conflict > pre) {
+    margin: .5rem 0 .75rem;
+    padding: .65rem .8rem;
+    border-radius: .4rem;
+    background: var(--panel);
+    font: .82rem/1.5 var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .data-preview :global(.data-conflict > select) { margin-top: .2rem; }
+
+  .data-risk {
+    margin-top: 1.15rem;
+    border-inline-start: 2px solid var(--accent);
+    padding-inline-start: 1rem;
+  }
+  .data-risk summary { font-weight: 630; }
+  .data-risk p { font-size: .92rem; color: var(--secondary); margin: .45rem 0 .85rem; }
+  .data-risk-actions { margin-top: .5rem; }
+  .data-center :global(.study-action.danger) {
+    border: 1px dashed var(--accent);
+    color: var(--accent);
+  }
+  .data-center :global(.study-action.danger:hover:not(:disabled)) {
+    border-style: solid;
+    border-color: var(--accent);
+  }
+
+  .data-raw-status { margin: .65rem 0 0; font-size: .9rem; color: var(--secondary); }
+  .data-raw-status:empty { display: none; }
+
+  .data-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem 1.25rem;
+    margin-top: 1.25rem;
+  }
+
+  @media (max-width: 740px) {
+    .data-chapter {
+      grid-template-columns: minmax(0, 1fr);
+      gap: .85rem;
+      padding: 1.25rem 0;
+    }
+    .data-chapter > header h2,
+    .data-chapter > header p {
+      display: inline;
+    }
+    .data-chapter > header p { margin-left: .55rem; }
+    .data-item {
+      grid-template-columns: minmax(0, 1fr);
+      align-items: start;
+    }
+  }
+</style>

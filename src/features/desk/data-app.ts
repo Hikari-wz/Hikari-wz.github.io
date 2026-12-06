@@ -4,12 +4,17 @@ import { prepareDesk } from './ui.ts';
 import { legacyRaw, mergePreview, type Preview } from './migration.ts';
 import { importBackup, backupLimit } from '../study/storage.ts';
 import { materialize, keyOf, type Entity } from './entities.ts';
-import { openCloudRepository, discardPending, pendingBackup, projected } from './repository.ts';
+import { openCloudRepository, discardPending, pendingBackup, projected, type SyncState } from './repository.ts';
 import type { DeskData } from '../academic/model.ts';
 
 const root = document.querySelector<HTMLElement>('#desk-data')!;
 const content = root.querySelector<HTMLElement>('[data-content]')!;
 const message = root.querySelector<HTMLElement>('[data-message]')!;
+
+function setMessage(text: string, error = false) {
+  message.textContent = text;
+  message.toggleAttribute('data-error', error);
+}
 function download(value: unknown, label: string) {
   const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -26,8 +31,24 @@ root.querySelector('[data-raw]')!.addEventListener('click', async () => {
   catch (error) { root.querySelector('[data-raw-status]')!.textContent = String(error); }
 });
 if (!cloudEnabled) {
-  content.textContent = '当前构建未启用云端模式。原有业务数据仍在原浏览器保存；原始导出入口可用。';
+  const notice = document.createElement('p');
+  notice.className = 'study-callout';
+  notice.textContent = '当前构建未启用云端模式。原有业务数据仍在原浏览器保存；下方「原浏览器旧数据」导出入口可用。';
+  content.replaceChildren(notice);
 } else {
+  const attentionBanner = root.querySelector<HTMLElement>('[data-attention-banner]')!;
+  const cloudExportBtn = root.querySelector<HTMLButtonElement>('[data-cloud-export]')!;
+  const outboxBtn = root.querySelector<HTMLButtonElement>('[data-outbox]')!;
+  window.addEventListener('desk-sync', event => {
+    const state = (event as CustomEvent<{ state?: SyncState }>).detail?.state;
+    if (!state) return;
+    const attention = state !== 'synced';
+    root.toggleAttribute('data-sync-attention', attention);
+    attentionBanner.hidden = !attention;
+    cloudExportBtn.classList.toggle('primary', !attention);
+    outboxBtn.classList.toggle('primary', attention);
+  });
+
   try {
     await prepareDesk(root, content);
     const repository = await openCloudRepository();
@@ -38,6 +59,8 @@ if (!cloudEnabled) {
     let choices: Record<string, 'cloud' | 'source' | 'both'> = {};
     let preview: Preview;
     const area = root.querySelector<HTMLElement>('[data-preview]')!;
+    const sourceInput = root.querySelector<HTMLInputElement>('[data-source]')!;
+
     async function fresh() {
       const cache = await pendingBackup();
       if (cache.pending.length) throw new Error('请先同步或处理当前待同步操作，再预览迁移。');
@@ -51,18 +74,30 @@ if (!cloudEnabled) {
     function renderPreview() {
       preview = mergePreview(cloud, source!, deleted, choices, sourceDeleted);
       area.replaceChildren();
+      const title = document.createElement('h3');
+      title.className = 'data-preview-title';
+      title.textContent = '合并预览';
+      area.append(title);
+
       const summary = document.createElement('p');
+      summary.className = 'data-preview-summary';
       summary.textContent = `新增 ${preview.added} 项，确认删除 ${preview.removed} 项，重复 ${preview.duplicates} 项，未解决冲突 ${preview.conflicts.length} 项，无法识别 0 项。学习记录 ${preview.before.count} → ${preview.after.count} 条，时长 ${preview.before.minutes} → ${preview.after.minutes} 分钟。`;
       area.append(summary);
+
       if (Object.keys(choices).length) {
-        const reset = document.createElement('button'); reset.className = 'study-action'; reset.textContent = '重置冲突选择';
-        reset.addEventListener('click', () => { choices = {}; renderPreview(); }); area.append(reset);
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'study-action';
+        reset.textContent = '重置冲突选择';
+        reset.addEventListener('click', () => { choices = {}; renderPreview(); });
+        area.append(reset);
       }
       for (const conflict of preview.conflicts) {
         const detail = document.createElement('details');
-        const title = document.createElement('summary'); title.textContent = conflict.key + '：' + conflict.reason;
-        detail.append(title);
-        const values = document.createElement('pre'); values.style.whiteSpace = 'pre-wrap'; values.style.overflowWrap = 'anywhere';
+        detail.className = 'data-conflict';
+        const heading = document.createElement('summary'); heading.textContent = conflict.key + '：' + conflict.reason;
+        detail.append(heading);
+        const values = document.createElement('pre');
         values.textContent = JSON.stringify({ 云端: conflict.cloud, 来源: conflict.source }, null, 2); detail.append(values);
         if (conflict.key !== '@references') {
           const select = document.createElement('select'); select.setAttribute('aria-label', conflict.key + ' 冲突选择');
@@ -75,28 +110,54 @@ if (!cloudEnabled) {
         }
         area.append(detail);
       }
-      const confirm = document.createElement('button'); confirm.className = 'study-action primary'; confirm.textContent = '确认合并到云端';
-      confirm.disabled = !!preview.conflicts.length;
-      confirm.addEventListener('click', () => void run(async () => {
+
+      const note = document.createElement('p');
+      note.className = 'data-preview-note';
+      note.textContent = preview.conflicts.length
+        ? '确认合并前，请先展开并逐项选择以上冲突的处理方式。'
+        : '对象：当前账户的云端数据。确认后将按以上预览写入本次改动；如需放弃导入，请点击「取消预览」。';
+      area.append(note);
+
+      const actionRow = document.createElement('div');
+      actionRow.className = 'study-actions';
+      const confirmButton = document.createElement('button');
+      confirmButton.type = 'button';
+      confirmButton.className = 'study-action primary';
+      confirmButton.textContent = '确认合并到云端';
+      confirmButton.disabled = !!preview.conflicts.length;
+      confirmButton.addEventListener('click', () => void run(async () => {
         const expected = structuredClone(cloud);
         const approved = structuredClone(preview.data);
         await repository.merge(expected, approved, preview.tombstones);
         const cache = await pendingBackup();
         if (cache.pending.length) throw new Error('合并已保存在待同步队列，尚未确认云端成功。可在网络恢复后重试。');
         const result = await repository.read();
-        message.textContent = `云端确认：${result.sessions.length} 条学习记录，共 ${result.sessions.reduce((n, row) => n + row.minutes, 0)} 分钟。请核对各来源并保留原始备份。`;
-        source = undefined; area.replaceChildren();
+        setMessage(`云端确认：${result.sessions.length} 条学习记录，共 ${result.sessions.reduce((n, row) => n + row.minutes, 0)} 分钟。请核对各来源并保留原始备份。`);
+        source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
       }));
-      area.append(confirm);
+
+      const cancelButton = document.createElement('button');
+      cancelButton.type = 'button';
+      cancelButton.className = 'study-action';
+      cancelButton.textContent = '取消预览';
+      cancelButton.addEventListener('click', () => {
+        source = undefined; sourceDeleted = []; choices = {};
+        area.replaceChildren();
+        setMessage('已取消本次合并预览，云端与本地数据未作任何改动。');
+        sourceInput.focus();
+      });
+
+      actionRow.append(confirmButton, cancelButton);
+      area.append(actionRow);
     }
     async function run(action: () => Promise<void>) {
       const controls = [...content.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>('button,input,select')];
       const previous = controls.map(control => control.disabled);
       controls.forEach(control => { control.disabled = true; });
-      try { await action(); } catch (error) { message.textContent = error instanceof Error ? error.message : String(error); }
+      try { await action(); } catch (error) { setMessage(error instanceof Error ? error.message : String(error), true); }
       finally { controls.forEach((control, index) => { control.disabled = previous[index]; }); }
     }
-    root.querySelector<HTMLInputElement>('[data-source]')!.addEventListener('change', event => void run(async () => {
+    sourceInput.addEventListener('change', event => void run(async () => {
       source = undefined; sourceDeleted = []; area.replaceChildren();
       const input = event.target as HTMLInputElement;
       const file = input.files?.[0]; input.value = ''; if (!file) return;
@@ -116,27 +177,40 @@ if (!cloudEnabled) {
         source = materialize(rows); sourceDeleted = rows.filter(row => row.deleted);
       } else source = importBackup(text);
       await repository.read(); await fresh(); choices = {}; renderPreview();
-      message.textContent = '已验证来源格式和关联。请核对预览后确认。';
+      setMessage('已验证来源格式和关联。请核对预览后确认。');
     }));
-    root.querySelector('[data-cloud-export]')!.addEventListener('click', () => void run(async () => {
+    cloudExportBtn.addEventListener('click', () => void run(async () => {
       await owner(); const { data, error } = await client().rpc('desk_snapshot'); if (error) throw error;
       materialize(data as Entity[]);
       download({ format: 'hikari-desk-cloud', version: 1, schema: 1, exportedAt: new Date().toISOString(),
         rows: data, sha256: await digest(data) }, 'cloud-backup');
-      message.textContent = '完整云端备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。';
+      setMessage('完整云端备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。');
     }));
     const outbox = async () => {
       const cache = await pendingBackup();
       download({ format: 'hikari-desk-outbox', version: 1, exportedAt: new Date().toISOString(), cache }, 'outbox');
     };
-    root.querySelector('[data-outbox]')!.addEventListener('click', () => void run(outbox));
+    outboxBtn.addEventListener('click', () => void run(async () => {
+      await outbox();
+      setMessage('已导出当前账号在本设备的缓存与待同步队列。请妥善保存，以便核对或作为来源文件导入。');
+    }));
     root.querySelector('[data-discard]')!.addEventListener('click', () => void run(async () => {
       await outbox();
-      if (!confirm('请确认刚生成的队列备份已保存。放弃本设备待同步修改并重新读取云端？')) return;
-      await discardPending(); await repository.read(); source = undefined; area.replaceChildren();
-      message.textContent = '已重新读取云端。可选择刚导出的队列文件，预览并合并需要保留的内容。';
+      if (!confirm(
+        '对象：当前账号在本设备的全部待同步修改。\n' +
+        '后果：确认后将永久清除本设备的待同步队列并重新读取云端数据；未同步的修改仅能通过刚才下载的队列备份文件重新预览导入。\n\n' +
+        '请确认队列备份已妥善保存，再继续放弃本设备待同步修改？',
+      )) {
+        setMessage('已取消放弃操作，本设备待同步队列未改变；刚才导出的队列备份可保留备查。');
+        return;
+      }
+      await discardPending(); await repository.read(); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
+      setMessage('已重新读取云端。可选择刚导出的队列文件，预览并合并需要保留的内容。');
     }));
-    root.querySelector('[data-retry]')!.addEventListener('click', () => void run(async () => { await repository.read(); }));
+    root.querySelector('[data-retry]')!.addEventListener('click', () => void run(async () => {
+      await repository.read();
+      setMessage('已完成云端核对与同步重试，最新状态见上方状态条。');
+    }));
     await repository.read();
-  } catch (error) { message.textContent = String(error); }
+  } catch (error) { setMessage(error instanceof Error ? error.message : String(error), true); }
 }

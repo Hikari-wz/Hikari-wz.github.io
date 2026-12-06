@@ -174,10 +174,10 @@ export async function prepareDesk(root: HTMLElement, content: HTMLElement) {
       case 'offline':
         setStripState(
           '○',
-          '离线 · 使用缓存',
+          count ? '离线 · 使用缓存' : '离线',
           (count
             ? `本设备仍有 ${count} 项待同步。请保留当前浏览器数据，联网后会自动重试。`
-            : '当前离线，正在使用本设备缓存。联网后会自动核对云端。') +
+            : '当前处于离线状态：如本设备已有缓存将继续使用，首次使用则需联网读取云端；联网后会自动核对。') +
             (rawDetail ? ` ${rawDetail}` : ''),
           true,
         );
