@@ -45,10 +45,6 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
           </div>
           <h2>待办中心</h2>
           <p>自动识别 QQ 群通知，集中查看和管理待办。</p>
-          <p class="desk-task-note" data-task-note>
-            <Icon name="lock" size={14} />
-            <span data-task-note-text>未登录 · 请先在下方「数据中心」登录，账户获授权后可用。</span>
-          </p>
           <div class="desk-task-actions">
             <button class="button desk-button-locked" type="button" disabled data-task-locked>
               <Icon name="lock" size={16} />
@@ -80,25 +76,16 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
 
   const card = document.querySelector<HTMLElement>('[data-task-center]');
   const link = card?.querySelector<HTMLAnchorElement>('.task-center-link');
-  const note = card?.querySelector<HTMLElement>('[data-task-note]');
-  const noteText = card?.querySelector<HTMLElement>('[data-task-note-text]');
   const locked = card?.querySelector<HTMLButtonElement>('[data-task-locked]');
   const lockedLabel = card?.querySelector<HTMLElement>('[data-task-locked-label]');
 
-  if (cloudEnabled && card && link && note && noteText && locked && lockedLabel) {
+  if (cloudEnabled && card && link && locked && lockedLabel) {
     const lockCard = (authed: boolean) => {
       card.removeAttribute('data-ready');
       link.hidden = true;
       link.removeAttribute('href');
-      note.hidden = false;
       locked.hidden = false;
-      if (authed) {
-        noteText.textContent = '未获授权 · 当前账号暂未配置待办中心入口。';
-        lockedLabel.textContent = '当前账号暂未获授权';
-      } else {
-        noteText.textContent = '未登录 · 请先在下方「数据中心」登录，账户获授权后可用。';
-        lockedLabel.textContent = '登录并获授权后可用';
-      }
+      lockedLabel.textContent = authed ? '当前账号暂未获授权' : '登录并获授权后可用';
     };
 
     client().auth.onAuthStateChange((_event, session) => {
@@ -111,7 +98,6 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
         if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return;
         link.href = url.href;
         link.hidden = false;
-        note.hidden = true;
         locked.hidden = true;
         card.setAttribute('data-ready', '');
       } catch {
@@ -131,6 +117,7 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
   .desk-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: 1fr;
     gap: 1.15rem;
   }
   .desk-grid section {
@@ -146,10 +133,6 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
   .desk-grid section:nth-child(3) {
     background: var(--panel);
   }
-  .desk-grid section.task-center:not([data-ready]) {
-    border-style: dashed;
-    background: var(--paper);
-  }
   .desk-card-head {
     width: 100%;
     display: flex;
@@ -158,24 +141,9 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
     color: var(--button);
     margin-bottom: clamp(1.05rem, 2.2vw, 1.95rem);
   }
-  .desk-grid section.task-center:not([data-ready]) .desk-card-head {
-    color: var(--muted);
-  }
   .desk-card-head i { font: italic 1.15rem var(--serif); color: var(--secondary); }
   .desk-grid h2 { font: 620 clamp(1.55rem, 2.4vw, 2.05rem)/1.35 var(--serif); margin: 0; }
   .desk-grid p { max-width: 34em; margin: .55rem 0 1.25rem; color: var(--secondary); }
-  .desk-grid .desk-task-note {
-    display: flex;
-    align-items: baseline;
-    gap: .4rem;
-    font-size: .88rem;
-    color: var(--muted);
-    margin: -.6rem 0 1.1rem;
-  }
-  .desk-grid .desk-task-note svg {
-    flex: none;
-    transform: translateY(2px);
-  }
   .desk-grid .button,
   .desk-task-actions {
     margin-top: auto;
@@ -183,9 +151,9 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
   .desk-grid .button { gap: .45rem; }
   .desk-task-actions .button { margin-top: 0; }
   .desk-button-locked {
-    background: var(--panel);
-    color: var(--muted);
-    border: 1px dashed var(--rule);
+    background: var(--paper);
+    color: var(--secondary);
+    border: 1px solid var(--rule);
     cursor: not-allowed;
   }
   .desk-button-locked:hover { filter: none; }
@@ -224,20 +192,18 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
     filter: none;
     background: color-mix(in srgb, var(--button) 88%, var(--button-text));
   }
-  .task-center[data-ready]:focus-within { box-shadow: 0 0 0 2px var(--focus); }
+  .task-center[data-ready]:has(:focus-visible) { box-shadow: 0 0 0 2px var(--focus); }
 
   @media (max-width: 740px) {
     .desk-page :global(.page-intro) { padding: 1.4rem 0 1.15rem; }
     .desk-page :global(.page-intro h1) { margin: .4rem 0 .45rem; }
-    .desk-grid { grid-template-columns: minmax(0, 1fr); gap: .65rem; }
+    .desk-grid { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; gap: .65rem; }
     .desk-grid section { padding: .88rem 1rem; }
     .desk-grid section:nth-child(odd) { background: color-mix(in srgb, var(--button) 6%, var(--paper)); }
     .desk-grid section:nth-child(even) { background: var(--panel); }
-    .desk-grid section.task-center:not([data-ready]) { background: var(--paper); }
     .desk-card-head { margin-bottom: .45rem; }
     .desk-grid h2 { font-size: 1.4rem; }
     .desk-grid p { margin: .3rem 0 .85rem; font-size: .94rem; line-height: 1.55; }
-    .desk-grid .desk-task-note { margin: -.45rem 0 .75rem; font-size: .85rem; }
     .desk-secondary { margin-top: 1rem; }
     .desk-row { grid-template-columns: 24px minmax(0, 1fr); gap: .25rem .8rem; padding: .9rem .1rem; }
     .desk-row-link { grid-column: 2; justify-self: start; }
