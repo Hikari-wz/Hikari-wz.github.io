@@ -502,10 +502,6 @@
   white-space: pre-wrap;
 }
 
-.prep [hidden] {
-  display: none !important;
-}
-
 @media (max-width: 900px) {
   .prep-detail-toolbar {
     grid-template-columns: auto repeat(2, minmax(0, 1fr));
@@ -517,10 +513,6 @@
 }
 
 @media (max-width: 720px) {
-  body:has(.prep) {
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-
   .prep-header {
     align-items: start;
   }

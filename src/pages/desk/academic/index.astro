@@ -1,11 +1,11 @@
 ---
 import Icon from '@/components/Icon.astro';
 import Site from '@/layouts/Site.astro';
-import '@/features/study/study.css';
+import '@/styles/workbench.css';
 import '@/features/academic/academic.css';
 ---
 <Site title="学业中心" description={import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud' ? '课内分配、课程策略与学业复盘，登录后跨设备共享。' : '课内分配、课程策略与学业复盘，保存在当前浏览器。'} viewportFit>
-  <div class="study academic" id="academic">
+  <div class="workbench academic" id="academic">
     <header class="study-header">
       <div>
         <a class="study-breadcrumb" href="/desk/" lang="en">Desk</a>
