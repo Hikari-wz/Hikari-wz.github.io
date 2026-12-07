@@ -1,6 +1,6 @@
 # Dot 协作入口与滚动备考计划
 
-2026-12-07 · 方案 · Codex · Phase 0 待独立审查。所有者确认后，各阶段按本文契约交付。总跟踪 [#31](https://github.com/Hikari-wz/Hikari-wz.github.io/issues/31)。
+2026-12-07 · 方案 · Codex · Phase 0 修订稿，待独立复审。所有者确认后，各阶段按本文契约交付。总跟踪 [#31](https://github.com/Hikari-wz/Hikari-wz.github.io/issues/31)。 [Gemini 首轮审查](https://github.com/Hikari-wz/Hikari-wz.github.io/pull/36#issuecomment-7478492678)
 
 目标是让周日制定的计划同时看见未完成任务、已记录的学习证据和有限预算。网站保存事实、验证与执行调整，Dot 在浏览器中判断知识依赖与补学价值，所有者决定取舍。沿用静态 Astro、Supabase 与现有工作台。范围止于 Prep 生命周期和单一协作网页，不引入模型 API、MCP、聊天、Agent 注册、推理服务、定时调度、生产迁移或全站改版。
 
@@ -16,6 +16,8 @@
 |src/features/study/{model,planning,statistics,time}.ts|WeeklyPlan 保存每日分钟、三轨预算、manual、revision。targetsOf 取有效目标，weekSessions、summarize、remainingAvailable 使用日期、实际 sessions 与每日余量；运行中 timer 尚未结算。localClock、monday、shiftDay、startOfDay 处理 IANA 时区与民用周界。|
 |src/features/academic/{model,allocation,review,validation}.ts|DeskData 组合 StudyData、PrepData 与 academic。course.subjectId 指向 subjects。scheduleOf 合并考试安排，stageAt、targetAt、weeklyAllocation 给出阶段、目标权重、校内预算及偏差。Result 带 metric、scope、condition、attempt、value/total。reviewOf 和版本、权重 adjustments 服务学业复盘，与 Prep 任务调整语义不同。|
 |src/features/desk/{entities,repository,cache}.ts|flatten/materialize 双向转换有限 kind，拒绝未知顶层字段或行种类；diff 按 payload 计算 expected，禁止墓碑复活。openCloudRepository 按用户加 Web Lock，read 同步后 materialize(projected(cache)) 并 settle；mutate 先 settle，再 reconcileReferences、reconcileUpdate、assertValid，变化写 IndexedDB 后重试，广播跨页刷新。read 本身不会持久化刚计算的 settle。|
+|src/features/desk/timer-bar.ts · eligibleTasks、finish 对话框|各工作台共用的结算代码按科目、周、!done 选任务，提交时再次 requireCurrent，再同批写 done、session 和 timer=null。一个过期勾选即可阻断整次保存。|
+|scripts/study-worker.js、scripts/fixtures/desk-db.mjs|Study 壳与资产 cache-first；一次 deskDatabase() 使用一个 PGlite 实例。需分别验证滞留客户端和跨连接锁等待。|
 |supabase/migrations/20261127031430*、20261127031618*、20261128110000*|desk_entities 主键 user_id/kind/id，行版本、ordinal、deleted；表 RLS、只读授权，公开 invoker 包装私有 definer。desk_commit 在 auth.uid() 账户事务锁内按 expected 写行、检查引用、记录 desk_operations。重复 UUID+相同 changes 返回当前快照，不同内容报错。末次迁移扩展 Prep 校验及私有 Storage。服务端现有校验不能充当六种规划命令的业务校验。|
 |src/features/desk/{data-app,migration}.ts、study/storage.ts、prep/materials.ts|云备份 v1/schema1 为含墓碑的行和 SHA-256；outbox v1 为按账户缓存/待同步，不直接重放。legacy raw/Study 备份经 importBackup；64 MiB 文件限制。mergePreview 按键和选择做合并，repository.merge 再比对预览基线；云端禁止整库覆盖。文件本体单独保存，恢复元数据受 fileMergeBlocked 限制。|
 |src/pages/desk.astro、src/features/desk/{client,ui}.ts、docs/DESIGN_SYSTEM.md|cloudMode 控制四卡与数据入口，owner() 检查 session，数据归属由数据库 auth.uid() 保证。保留待办卡本身的授权规则。共用 workbench.css 登录/同步组件、主题 tokens 和现有键盘交互。|
@@ -25,24 +27,30 @@
 
 ## Phase 1 · 任务、周界与历史
 
-保留 prepTasks 实体与 ID，week 始终为当前执行周；新增 originalWeek（创建后不可改）、disposition（缺省 active，可为 archived/merged）、reason（两种终态必填）、mergedInto（仅 merged 必填）、estimateMinutes（可缺，正整数，显示为估算）。旧记录第一次观察以当时 week 作为基线，另存 originBasis=observed；新增有来源计划者取 created。历史搬动过的旧任务原周未知，界面注明“首次观察周”。done 继续作为完成位。active+done 为完成，active+未完成可执行，终态强制 done=false。禁止组合矛盾字段。原有标题/说明/标识长度与日期校验继续有效。新建 position 使用目标组尾部，稳定次序为 position,id。
+保留 prepTasks 实体与 ID，week 始终为当前执行周；新增 originalWeek（创建后不可改）、disposition（缺省 active，可为 archived/merged/voided）、reason（终态必填；voided 仅补偿撤销新增时由服务端写入）、mergedInto（仅 merged 必填）、estimateMinutes（可缺，正整数，显示为估算）。旧记录第一次观察以当时 week 作为基线，另存 originBasis=observed；新增有来源计划者取 created。历史搬动过的旧任务原周未知，界面注明“首次观察周”。done 继续作为完成位。active+done 为完成，active+未完成可执行，终态强制 done=false。禁止组合矛盾字段。原有标题/说明/标识长度与日期校验继续有效。新建 position 使用目标组尾部，稳定次序为 position,id。
 
 - 池条件为选定 termId/courseId、active、!done 且 week < 当前民用周一。与查看周或提案 targetWeek 分离；无复制、每周迁移或定时器。跨学期保留在原学期筛选，考试结束留待判断，禁止自动归档。新安排限当前可用校内课程、未归档学期，目标周和学期有日期交集。考试后调整提示核对理由，跨学期安排拒绝。历史课程可查、可说明归档。
 - 结转/延期均更新 week，前者来自未完成的过去执行周，按计划生成时的源周与 asOf 分类并在预览显示生效日。周日 21:00 另列本周未完成候选，周一前不算欠账。未批准前仍可勾选；已批准移动即改变执行周，显示原周与记录。禁止把计划标签改写为已完成。
 - 合并限同课程同学期不同活动未完成任务；来源成为终态，目标保留 ID 与完成位，不累加估时，不复制内容。拒绝环、终态目标及再次处置有活跃来源指向的目标（撤销先解关联）。归档保留原因和来源。调整 UI 代替常规删除；新增、编辑、导入、手工勾选/取消、排序、恢复和批量命令都须走同一历史捕获层。Dot 禁止切换 done 或编辑/移动已完成项。
 - 导入继续使用原 ID 算法和墓碑；已移动、合并、归档或完成的行仍参与查重。缺 ID 的回退同时比对首次导入的周与规范化标题（在基线/首次导入记录保留）及现行指纹；预览与写时共用一个判断。改动源文造成无法识别的条目列为人工勾选，禁止猜测覆盖。保留课程全局说明及导入时原有 done。
 
-**历史账本。** 推荐服务端在同一提交事务内生成不可变 prepEvents 行，键为命令 UUID+任务 ID，每项存账户内任务 ID、before/after（含完成、来源、周与位置）、动作/原因、关联 proposalId 或 null、服务端 acceptedAt、排序序号与当时有效时区。修改相关设置时记录时区生效边界。启用时在账户锁内记录 coverageStart、时区与当前任务基线。以后从完整基线按服务器认可顺序取截止下一周起点前的最后状态；空闲多周照样可重算，不需在线关周。服务器锁内分配时间/顺序，避免事务开始时间早于前笔；时间相等按顺序。离线周日勾选周一才获确认，记为周一确认，可另示本机报告时间，不能倒写云端周末。时区变化保留已结束周原边界；当前周采用开周时区，下一周使用最新配置，边界从上一结算终点连续衔接。以 study/time 为日期语义基准，用 DST、时区变更夹具校准服务端。多周未访问、无变化用最后有效状态结转计算。周日晚绝不调用提前关周选项。旧周覆盖不完整仅显示“按当前记录统计，周末状态未知”，启用所在周注明部分覆盖；恢复来源若缺事件同样标记断点。
+**历史账本与周界。** 启用时在账户事务锁内创建 prep_coverage 基线（账户、起始序号、时间、时区及协议代数，主键 user_id）和各既有任务的 observed 状态。从基线和 prep_events 重放到截止点；未覆盖或启用当周标注未知或部分覆盖。离线操作按云端确认时刻入账，客户端时间仅作说明。采用半开时间区间，恰在下周起点的写入属于下周；同一事务的所有事件使用同一个时刻及事务序号。
+
+事件键 (user_id, seq, item_index)，另以 (user_id, operation_id, task_id) 对每批每任务终态去重。序号在同一账户锁内分配。存 taskId、动作、原因（至多 500 字）、可空提案引用、acceptedAt、时区段、行版本及统计字段变化（termId/courseId、week/originalWeek/originBasis、done、disposition、mergedInto、position、estimateMinutes、移出周标记）；基线存完整统计字段。编辑标题/说明仅记变更字段名；导入指纹另存首次标题规范化摘要。审核与安全撤销所需的大文本差异仅存入按需读取的提案详情一次。普通任务更新前值从库行取得，服务端按已验证动作与实际差异生成事件。undo 使用补偿批次的新 operation_id；普通事件不保存可重放的授权。
+
+在锁内取 clock_timestamp() 为 serverNow，写时以账户上次接受时间为下界保证单调顺序。以 study/time.ts 的 localClock、monday、shiftDay、startOfDay 为民用日期基准。设 W 的区间为 [start,end)，end 在开周时按该周时区的下周一零点确定。所有 settings 写路径都比较事务前后时区；变化时追加 (user_id,seq,item_index) 的 timezone 事件，记录新旧时区及 effectiveAt=end。该边界前最后一次变更决定下一周时区；下一周从同一 end 开始，周标签加七天，周末取新时区再下一周一的起点，避免重复或遗漏时刻。显示有效规划时区与待生效设置。多周未访问按区间推进，无定时结算。
 
 |指标|按同一截止点计算；进行中显示截至时刻|
 |---|---|
-|原定|分母为已创建且 originalWeek=W 的任务（含后来移出/处置），分子为截止时已完成的这些 ID。观察来源单列。|
-|已安排补学|执行周 W 且 originalWeek<W 的活动项，其中完成数/总数；标明原周。|
-|全部执行|截止时 week=W 的活动项，其中完成数/总数；含提前安排的未来原周任务，按 ID 去重。未安排的池不入分母。|
-|整体路线|课程全路线已完成/全部已建任务，列出归档、合并各数，避免移除分母抬高完成率。|
-|待补学与处置|按池条件计数，归档、合并分别计数；分母为零显示无任务。|
+|原定|截至统计时刻按 originalWeek=W 计 ID，已移出/归档/合并仍保留在分母，完成取截至时刻的事实；观察来源单列。voided 在生效时起排除，已封闭周仍按当时状态重放。|
+|已安排补学|取下行执行集合中 originalWeek<W 的 ID，分别列完成、移出、其他未完成。|
+|全部执行|W 开始时在 W 的活动任务，加 W 期间实际进入 W 的活动任务，按 ID 去重。任一入口把当周项移出，服务端从 before.week 记录 rolledOutFromWeek=W；归档/合并显示处置结果，均保留当周承诺分母。完成数取截至时刻在 W 执行期间的有效完成，移出后在其他周的勾选不算 W 完成。移回不重复计数；voided 生效后排除。历史池中从未安排至 W 的任务不在集合。故周日 3/5 移出两项仍为 3/5，另列移出 2。|
+|整体路线|课程全路线已完成/全部已建且截至该时刻未 voided 的任务，列出归档、合并各数，避免移除分母抬高完成率。|
+|待补学与处置|按池条件计数，归档、合并分别计数，voided 仅审计可见；分母为零显示无任务。|
 
-历史查询只读；晚完成、晚新增、撤销、补录均产生新事件。选择事件重放（中等开发及存储成本）胜于每次访问覆盖周快照（访问间写入时刻不明），暂不增加物化周表。事件增量随真实 Prep 修改增长，测量全量快照与 64 MiB 备份上限，接近限制时停止扩大批次并先交付可验证的分页备份方案。
+### 共享计时与普通任务写入
+
+Prep 表单、导入、手工完成/取消、排序、计时结算、数据中心合并均经下文同一 Repository/数据库内核。计时启动上下文和结算候选共用 active 且未完成的资格判断，保留现有科目及日期过滤。提交 timerFinish 命令携带原 timer 版本、session、可选任务 ID 与期望版本。服务端在锁内优先验证计时和 session 的正常约束；对已变化、移周、终态或失去资格的可选勾选，跳过并随回执列出 ID 与原因，其余有效项才完成并记事件。有效 session 和清除 timer 在同一事务，重复原请求只返回原结算结果。禁止把目标任务失效视为 session 保存失败。计时本身 CAS 冲突仍拒绝并保留表单。可选择仅保存计时；含任务语义的 v2 离线操作持久化到独立的版本化命令队列；旧页永远不能把它读成 v1 changes。新页在同一账户 Web Lock 内先排清旧队列再处理新队列，存在冲突则保留两者供导出。离线保存固定命令与 ID，重连按原预期复核，不在本机标成云端成功。该“可选勾选”规则仅适用于计时，Dot 批次始终全有或全无。
 
 ## Phase 2 · 单次访问读取
 
@@ -50,20 +58,20 @@
 
 Dot 页三个 h2 为学习快照、计划调整、操作历史。语义表头、label、details、button、textarea、aria-live 与稳定 data-action/data-task-id；文本摘要与 JSON 取同一 DTO，复制失败保留可选全文，下载 UTF-8 JSON。Phase 2 后两区仅说明开放阶段。Phase 3 提供粘贴、文件、逐条错误路径、预览、保存、拒绝、所有者批准、重新读取验证、撤销预览。加载/未登录/首次失败/离线缓存/待同步/冲突/已确认分态；登出或切换用户清除 DOM、内存、异步响应与下载 URL。静态 HTML 仅有壳；不得预渲染私人字段，日志、截图及测试全用合成数据，排除私人页面数据的 SW/HTTP 持久响应缓存。
 
-**读取契约 v1**（字段名为实现契约，日期为 ISO 民用日，时刻为 UTC ISO，分钟整数，比例 0..1）。在 Repository 新增一次锁内 verifiedRead，返回同一 desk_snapshot 的实体版本与 materialize 后数据、验证时刻、sync。禁止分两次 read 与 pendingBackup 拼接。同步状态须显式返回，不能凭无 pending 推断最近拉取成功。缓存可标记只读；新建提案、审核和验证均要求在线最新已确认视图。
+**读取契约 v1。** 日期为 ISO 民用日、时刻为 UTC ISO、预算单位为分钟、比例 0..1。Repository.verifiedRead 先处理本机 outbox，确认账户与无待同步冲突，再通过同一 Dot 读取 RPC 在账户锁内返回业务实体、所选窗口摘要、serverNow、有效时区段、coverage 与版本索引。generatedAt、confirmedAt、currentWeek 共用这个时钟；批准时重新取锁内 serverNow。设备时钟仅显示本地接收时间。读取失败只展示有标识的旧数据，禁止以 pending 为空冒充确认。
 
 |顶层字段|内容与来源|
 |---|---|
-|schemaVersion, generatedAt, timezone, currentWeek, targetWeek, termId|固定 1；由 settings 时区及 localClock/monday 计算；targetWeek 默认下一周，可显式选择；保留当前和规划目标的区别。|
-|sync, revision|state、confirmedAt、pendingCount；revision 含协议代数、覆盖起点和被引用实体 kind/id/version 索引，缺行显式 null。各受影响周组按有序 ID+版本建成员清单以检测新增。|
+|schemaVersion, generatedAt, timezone, currentWeek, targetWeek, termId|固定 1；由 serverNow 与有效周界计算；targetWeek 默认下一周，可显式选择；保留当前和规划目标的区别。|
+|sync, revision|state、confirmedAt、pendingCount；revision 带 snapshotId、代数及观察时刻。规划基线的版本与成员索引由页面绑定；摘要显示基线时间、学期和目标周。|
 |study.weeks[]|week、phase、available/reserve/allocatable、三轨目标/实际、remainingAvailable、校内 remaining、各 subjectId 实际分钟与实际占比、历史投入及目标差。复用已保存 WeeklyPlan、targetsOf、summarize、weeklyAllocation，不将全部空余时间算作校内，也不把运行中计时算作已记录。|
 |academic|当前学期、课程稳定 ID/标签/目标权重、阶段、scheduleOf 的日期/确定性/准备说明、Result 的范围/条件/尝试/得分与满分、已有周报及反馈。独立验收须有实际 condition=independent 且匹配成绩类型，保留原量纲和日期。|
-|prep|任务 ID、课程/学期、原周及依据、执行周、position、done、处置、估时，历史/本周/未来及周日候选引用同一任务表；池 ID、统计截止与覆盖、调整事件及来源关系。资料仅列名称、类型、ID、可授权打开的 Prep 页面定位（由资料 UI 按用户鉴权打开），不导出短期签名、对象内容或令牌。|
+|prep|任务 ID、课程/学期、原周及依据、执行周、position、done、处置、估时，历史/本周/未来及周日候选引用同一任务表；池 ID、统计截止与覆盖、近期调整摘要与来源关系；窗口及分页见下文。资料仅列名称、类型、ID、可授权打开的 Prep 页面定位（由资料 UI 按用户鉴权打开），不导出短期签名、对象内容或令牌。|
 |missing[]|每项为 path、reason，如 noSavedPlan、notRecorded、partialHistory。未知数值为 null；已知空集合为 []。知识依赖、考频、耗时或验收无记录时明示缺失。任务完成率只表示任务进度。|
-
+**查询窗口与容量。** 普通 Study/Academic/Prep 刷新仍读取 desk_snapshot()；历史独立按 (user_id,termId,courseId,seq) 及 (user_id,taskId,seq) 索引查询。Dot 默认仅请求选中学期的任务和最近四个执行周的变更摘要，历史明细每页最多 100 条，返回 hasMore、cursor 与固定上界 seq；旧页及完整历史可按同一上界下载，不遗漏同序号的 item_index。提案列表按账户和创建序分页，只进详情才取差异。业务快照 JSON 保留完整字段和缺失说明，分页摘要明确标记覆盖范围。容量验收用 500 任务（含最长 notes）、5000 事件和 200 提案：冻结业务行仅增加历史时，v1 RPC 响应及 IDB rows 字节数须不变。记录 Dot 默认响应字节、分页行数、冷/热查询耗时和 64 MiB 备份边界；检查 4 课 × 8 周夹具的一次粘贴。超限须提示并独立分页导出历史，不得截断后报告完整。
 ## Phase 3 · 输入、预览与审核
 
-strict JSON v1；对象逐层拒绝额外字段，拒绝重复键、超长文本/文件、非整数估时和无效日期。UTF-8 输入上限 256 KiB、1–100 项，先查大小后解析。信封必含 schemaVersion=1、proposalId(UUID)、termId、targetWeek、summary(1–500)、base（从已确认快照复制的相关依赖版本、组成员与当前周/规划时区）、operations 数组。每项 action 与 reason(1–500) 必填，其余只允许下表。禁止用户提供 actor、approved、done、patch、预算或任意实体 changes。
+strict JSON v1；对象逐层拒绝额外字段，拒绝重复键、超长文本/文件、非整数估时和无效日期。UTF-8 输入上限 256 KiB、1–100 项，先查大小后解析。信封必含 schemaVersion=1、proposalId(UUID)、termId、targetWeek、summary(1–500)、snapshotId（开始规划时取得的基线 UUID）、operations 数组。每项 action 与 reason(1–500) 必填，其余只允许下表。禁止用户提供 actor、approved、done、patch、预算或任意实体 changes。
 
 |action|其余输入|约束与结果|
 |---|---|---|
@@ -72,33 +80,41 @@ strict JSON v1；对象逐层拒绝额外字段，拒绝重复键、超长文本
 |edit|taskId,fields|仅 title、notes、estimateMinutes，至少一项；null 仅用于清空估时。|
 |merge|taskId,targetTaskId|两个 ID 均有 expected，依前述同课程、不成环规则。|
 |archive|taskId|记录 reason，保留任务。|
-|reorder|courseId,week,taskIds|精确排列此组可规划未完成项，一个 ID 一次。不触碰已完成项的 position；按可用排序槽重排，遇重复位置导致无法精确排序则拒绝并提示人工整理。|
+|reorder|courseId,week,taskIds|仅按请求重排本组 active 未完成项，ID 必须等于模拟后全部可排项。完成项保留 position，终态不占槽。若可排位置重复或与完成项冲突，返回组及冲突 ID；已完成项彼此同位仍按 ID 稳定排序。Prep 页“整理本周排序”展示前后序并确认：按 (position,id) 遍历可排项，依次分配从 0 起跳过完成项位置的唯一非负整数；所有变更带组成员 CAS 与事件，完成/终态行不写。重新读取后再提交提案。|
 
-标题 1–200、说明 ≤10000，估时 1–10080 分钟。先按数组顺序模拟，组顺序以模拟中间状态为准；同任务多次实质编辑拒绝，reorder 可引用本批新建/移动项。相同输入产出确定的 ID、位置及终态。纯校验器输出逐项 before/after、课程周次、原因、组顺序、风险、未知项及预算对照。保存时冻结规范化请求、相关读集、预览和预算依据；服务器重新生成并核对规范化业务结果，差异拒绝。展示已保存版本供审核；任何修改生成新 ID 重新审核。时间戳和服务器回执不参与预览相等性。
+标题 1–200、说明 ≤10000，估时 1–10080 分钟。先按数组顺序模拟，组顺序以模拟中间状态为准；同任务多次实质编辑拒绝，reorder 可引用本批新建/移动项。相同输入产出确定的 ID、位置及终态。纯校验器输出逐项 before/after、课程周次、原因、组顺序、风险、未知项及预算对照。保存时冻结规范化请求、相关读集、预览和预算依据；服务器重新生成并核对规范化业务结果，差异拒绝。展示已保存版本供审核；任何修改生成新 ID 重新审核。延期/结转展示标签、审核时钟和服务器回执不参与预览相等性。
 
 负荷按受影响课程/周汇总改前改后“已估分钟 + 未估项数”，与已保存的校内预算及学科分配比对；未来周无预算或任一项缺估时标记可行性未验证，完整但超额显示差值与需重新取舍项。估时只是计划值；预览不能保证其他学习占用为零。操作不写 plans，审核显式看见超额及未知。
 
 ### 数据库与 Repository 边界
 
-采用版本化 SQL 迁移，在 desk_entities 加 prepEvents、prepProposals 与单例 prepCoverage 等受保护 kind，沿用账户锁、entity version、事务及回执；对应扩展 kinds、flatten、materialize、验证、导入合并和备份。历史/提案不可经通用 diff 创建、覆盖或 tombstone。新增 Desk Repository 命令（save/reject/apply/undo），由窄 public invoker 调用 desk_private 处理器；抽取现有 desk_commit 锁内 CAS/引用/回执逻辑为共同私有内核，普通业务继续原入口。客户端无直接写表权限；新命令只接收规划协议或已存提案 ID 与版本，不接收调用者提供的任意行。私有内核撤销 authenticated/public 直接 execute，包装器所需权限仅给安全检查完整的入口。防止以旧通用 RPC 写 protected kind 或伪造审计。普通 Prep 作者操作产生服务器派生事件；备份恢复使用专门受限导入语义。不要复用 Academic 的权重 Proposal、用 localStorage 保存待审单、另建 HTTP 服务或增加可任意写表的 API。
+**物理边界。** 提案键 (user_id, proposal_id)，status/version 以 CAS 递增；实体 ID 与 operation_id 分属业务对象和投递请求。 业务任务继续用 desk_entities 原有 prepTasks kind 和兼容旧校验的扩展 payload。prep_events、prep_proposals、prep_coverage 在非暴露的 desk_private schema 建独立表，启用 RLS，复合主键或唯一约束都含 user_id。历史、提案及其版本、基线均不进入 desk_snapshot、materialize 或普通业务 IndexedDB；授权的 Desk RPC 按需读取。保留当前账户锁、版本 CAS、引用校验、墓碑和幂等回执内核，不增加独立写库服务。
+
+**权限链。** 每个 public 入口 SECURITY INVOKER → 同名私有 SECURITY DEFINER handler → 私有共享内核。包装器和 handler 仅授 authenticated EXECUTE；从 PUBLIC、anon 撤销。authenticated 已有 schema USAGE，因此直调 handler 也必须执行同一 auth.uid()、账户归属、命令白名单及状态校验。所有 core、事件生成及授权辅助函数在创建事务中显式 REVOKE ALL FROM PUBLIC, anon, authenticated（包括默认 EXECUTE）；固定空 search_path、限定对象名。私表无客户端表权限，拒绝直读写；不依赖隐藏 schema 代替权限校验。所有入口取 auth.uid()，忽略或拒绝外传 owner。受保护表名不在业务 kind 白名单。
+
+**RPC 与事务。** 保留 public.desk_snapshot()、public.desk_commit(operation_id uuid, changes jsonb) 的入参和成功返回形状。新版普通写使用不同名 public.desk_commit_v2(operation_id uuid, changes jsonb, command jsonb)，无默认参数/重载。command 为封闭联合（常规业务、手工任务、导入、计时结算、恢复），含受限动作、对象 ID、期望版本及按动作要求的原因。changes 只承载允许的业务 diff；每个 Prep 目标须有且仅有匹配动作，服务端从锁内旧值推导允许的新值和字段集，拒绝额外变更。计时的可选任务由 handler 从勾选指令生成；不接受泛用任务 patch。新建、编辑、改期、勾选/取消、合并、归档、排序按动作分别校验；导入仅新增或跳过，并保留来源 done；恢复仅合并预览中可由普通动作表达的业务差异，保护字段冲突拒绝，restore 标签不能扩大动作权限。旧任务已有调整时，不得通过恢复把终态或完成状态降级。跨 kind 副作用按入口限定，timerFinish 只许合法 timer→session 结算和有效可选完成。常规 Study 数据继续既有业务路径。Dot 独立命令入口只接受 save/reject/apply/undo 的 schema，拒绝原始 changes。每种入口均在同一账户事务锁下依次匹配操作回执（绑定协议、命令与内容）、检查版本、计算最终图、校验、写行与事件及回执；失败回滚整笔。
+
+**服务端共同不变量。** 对已启用账户，任何任务路径禁止 deleted=true、重用墓碑或改写原周及 originBasis。新建初始化来源，旧任务观察值取启用基线；active 才可切换 done。archive/merge 仅从 active 未完成转出，终态 done=false，reason 必填；merge 唯一目标须同课同学期、活动未完成且不同 ID，批末验证无环和已有有效来源的目标不能再终态化。终态只可由已验证的撤销动作逆转；voided 仅由 undo(create) 产生。不得跨动作改课程/学期使现有关系悬空。现有引用校验再检查 term、school subject 和合法周。只允许受限动作修改其专属字段；before/after、时区边界、提案状态、actor 和回执均由服务器产生。每个修改 settings 的入口（包括旧 RPC）在相同锁内比较 timezone 并追加生效记录；禁止删除影响覆盖的 settings。保留旧客户端的合法非 Prep 写入。
+
+**固定规划基线。** 用户在已确认的 Dot 页开始规划时，读取 RPC 在同一锁内生成 snapshotId 并保存账户绑定、只读的短期版本清单（独立私表，含学期、目标周、有效时区、组成员、缺行、证据版本与 serverNow；不复制 notes 或 session 正文）。仅在显式开始规划时建清单，7 天有效，到期按账户下次使用清理；pending 提案单独保留已裁剪的读集。复制/下载的快照、模板及跨设备导入均携带同一 snapshotId。已绑定草稿可自动填入这个 ID，刷新或打开新快照不换绑；外部 JSON 必须带原 ID，缺失、异主、过期或显式 ID 与绑定不符时要求重新选择原快照或重新规划。服务器按操作和证据范围从原清单提取读集，与锁内现状比较；未记录的范围不得从最新库补足。基线只为追踪观察版本，无批准权。
 
 1. **保存。** 客户端解析、服务端在 auth.uid() 锁内装载最新实体，重算完整必需读集（客户端不能省略），校验版本、成员、时区/日期及六种操作，建立 pending 提案。相同账户+proposalId+相同规范请求返回原记录；异文同 ID 拒绝。此步正式任务无差异。拒绝只允许 pending → rejected，保存理由、服务器时间与 uid。
-2. **批准应用。** pending → applied 与所有任务改动、事件及回执同一事务，一处失败全回滚。锁内重新核对 pending 行版本、计划/课程、来源和目标任务、merge 反向引用、组成员（含并发插入）、命令资格与已保存的 before/after。计算与批准预览有任何差异，返回对应路径和“刷新并新建提案”；原单仍可查/拒绝，可显示派生 stale。过周重审，不能凭过期当前周继续结转。无单独“先批准后写任务”的窗口。
+2. **批准应用。** pending → applied 与所有任务改动、事件及回执同一事务，一处失败全回滚。锁内重新核对 pending 行版本、计划/课程、来源和目标任务、merge 反向引用、组成员（含并发插入）、命令资格与已保存的 before/after。计算与批准预览有任何差异，返回对应路径和“刷新并新建提案”；原单仍可查/拒绝，可显示派生 stale。审核时比较业务差异，允许周日 W 生成、周一 W+1 批准。若信封目标周或 create/reschedule 的执行目标早于审核时当前周，或读集、资格、负荷结论实质改变则拒绝。对历史任务的归档、合并以其资格判定，源周早于当前周并非过期。仅展示标签变化则提示跨周并保留原预览与审核标签，按相同业务结果执行。无单独“先批准后写任务”的窗口。
 3. **冲突粒度。** 必验源/目标周任务集合与版本、引用学期与校内课程、相关周预算行（含原来缺失）、影响计划的考试安排/成绩等证据集与当前阶段/目标权重输入。以同一快照生成服务端能重算的范围选择器（term、课程 ID、周列表），对排程及相关成绩的增删也比较集合。显式引用的复盘或学习记录纳入读集。未引用的计时/会话只作截至某时的观察，刷新审核页显示当前投入与原观察差异；影响可用负荷结论时要求重新预览。禁止使用全库散列或把新拉到的 version 替换旧 expected。初版允许同一 term 配置聚合上的保守冲突，后续按误报证据再细化。
-4. **同步。** 新命令在线发起；先在按 uid 的 IndexedDB 保留命令 UUID、类型、不可变请求与“待查询结果”。不把未确认批准投影为已执行。超时或刷新按原 ID 查回执/提案，身份一致且请求相同才可安全重试；不以生成新 ID 重发。已有 outbox 先同步，有 conflict 先去数据中心导出后处理。返回时区分“服务器已提交，复读失败”和“提交结果未知”；以已确认行版本、事件与状态复读验证，不拿重试返回的全库快照冒充当时结果。保存/拒绝/应用/撤销各自独立 operation UUID，服务器保存请求类型和规范内容，跨设备重复批准最多一笔 mutation。若已有后续编辑，用回执证明原提交，另列当前差异。
+4. **同步。** 新命令在线发起；先在独立于 v1 原始 changes 队列的按 uid 的 IndexedDB 命令区保留命令 UUID、类型、不可变请求与“待查询结果”。不把未确认批准投影为已执行。超时或刷新按原 ID 查回执/提案，身份一致且请求相同才可安全重试；不以生成新 ID 重发。已有 outbox 先同步，有 conflict 先去数据中心导出后处理。返回时区分“服务器已提交，复读失败”和“提交结果未知”；以已确认行版本、事件与状态复读验证，不拿重试返回的全库快照冒充当时结果。保存/拒绝/应用/撤销各自独立 operation UUID，服务器保存请求类型和规范内容，跨设备重复批准最多一笔 mutation。若已有后续编辑，用回执证明原提交，另列当前差异。
 5. **历史。** 提案记录 createdAt、decisionAt、executedAt、uid、显示用 channel、summary、reasons、before/after、相关 ID、postVersions、操作回执。来源仅证明登录账户与命令入口；浏览器标签不能证明操作者本人。页面同时展示本机请求投递状态和云端事实。保存/决定可更新提案状态，已冻结内容与执行事件只追加。
-6. **撤销。** 仅最近一次实际应用且尚未撤销的批次；锁内要求与保存的 after 版本、相关组成员、反向引用均相符，逐项逆序预演，显示将恢复哪些字段。任何已完成、被再次编辑、重排或新关联项造成冲突则整批拒绝并指出 ID。还原原周/position/处置等允许字段，禁止写 done。批次新建任务改为“撤销新增”的归档行，保留 ID 和轨迹；撤销合并仅释放原来源。若无法无损恢复组序拒绝。追加补偿事件，更新 applied → undone 与回执；不得删除原调整或覆盖后续学习记录。拒绝、撤销均为终态，重做需新提案。
+6. **撤销。** 仅最近一次实际应用且尚未撤销的批次；锁内要求与保存的 after 版本、相关组成员、反向引用均相符，逐项逆序预演，显示将恢复哪些字段。任何已完成、被再次编辑、重排或新关联项造成冲突则整批拒绝并指出 ID。还原原周/position/处置等允许字段，禁止写 done。批次新建任务改为voided（撤销新增），从补偿时刻起排除于池、执行/原定/路线分母及普通归档计数，保留 ID 和轨迹；撤销合并仅释放原来源。若无法无损恢复组序拒绝。追加补偿事件，更新 applied → undone 与回执；不得删除原调整或覆盖后续学习记录。拒绝、撤销均为终态，重做需新提案。
 
 **身份取舍（所有者决策）。** 推荐首版共用现有账户，Dot 文档规定止于保存及汇报，批准按钮置于明确的所有者审核详情。成本低、可跨设备，但相同 session 权能可调用相同 RPC；即使页面隐藏按钮也做不到独立人工授权。如果这属于安全硬约束，Phase 3 前改用独立 Supabase Auth 用户和显式 owner→delegate 映射，在数据库只允许委托账户读取授权范围及提交提案，拒绝其普通 desk_commit、批准、恢复与撤销操作；所有者独享修改目标账户数据的授权。需增加授权/撤销、双身份 RLS、缓存分区与跨账户越权测试，不能仅增加前端角色位。本轮不授予权限，不共享 service role 或数据库管理员密钥。数据库迁移和发布需另外授权。
 
 ## 迁移、恢复及回退
 
-推荐增量 schema 与协议版本栅栏，代价是旧在线客户端到切换时须刷新；双写两套模型容易产生不同的历史与队列。避免全量原地重写任务。按下列顺序隔离验证：
+先部署增量 schema 和兼容 RPC，再按账户启用。旧 Study PWA 可继续读原结构、写无 Prep 的学习记录。部署及回退按以下顺序隔离验证。
 
-1. 只增加私有 helper、允许的新 kind/新 RPC 与按账户 capability；默认 v1。先发布能读 v1/v2、导出两种队列及理解受保护行的客户端；检查 SW 更新、老标签及本机未确认请求。未启用前无 v2 行。owner 启用前导出云行、各设备 outbox、文件本体，验证哈希并试恢复；离线设备未知则记录风险。
-2. v2 client 通过版本协商调用带 generation 的提交。启用在账户事务锁内写基线、coverage 与最低 writer 代数。启用后旧提交在写前明确报“升级并导出待同步”，含旧客户端 restore/普通写入口；旧队列不静默翻译新 expected。保留读取/导出旧缓存的恢复路径。未知 kind 的旧代码原本会拒绝快照，不能指望旧页继续正常使用。先在隔离库证明旧/新互操作和失败不污染行，再允许所有者选择生产切换时机。
-3. 扩展云备份 schema=2，纳入所有新 kind、代数、审计覆盖及状态；命令待核对记录有独立版本的 outbox 导出。接受 v1、legacy、v1 outbox 为来源，缺字段在读取层默认，未知未来 schema 拒绝且保留文件。mergePreview 对相同 ID 保留现状或明确冲突，完整校验关联和合并目标；旧来源不得降级受保护状态、删审计或复活墓碑。备份不是批准书：导入提案/事件仅作带来源的只读历史副本，禁止恢复可执行 pending、幂等收据或可撤销权。导入的正式任务变化须经恢复预览，以当前服务端接受时间追加恢复事件；跨库历史注明“备份来源，未在本库验证”，恢复后从新基线开始官方结算，保留既有本库真实历史。需要灾难级等价恢复时须用所有者控制的可信数据库备份（含回执、权限与 Storage 单独恢复），先隔离演练，不能从浏览器 JSON 推断。
-4. 上线后发现错误先关新增写命令/入口，保留最新版可读客户端、数据库策略、历史与回执。旧客户端不能理解新 kind，禁止直接回滚到 v1 写者或删除新列/实体。回退 UI 可用最后兼容版本；必要时暂停 Prep 写入、导出队列并前向修复。灾难恢复、生产迁移、部署及合并均由所有者另行决定。Phase 0 仅回退此文档即可。
+1. 先建立私表、白名单 handler 与受限 core，默认账户 v1。新代码先能读旧任务、导出旧队列，DB 已就绪才开放新入口。启用前备份云行、设备 outbox 与文件，先试恢复；登记无法盘点的旧设备。
+2. 按账户锁原子写入 coverage 与基线。v1 handler 先认领已有相同成功回执（含切换前已提交但应答丢失的操作），否则启用后任何包含 prepTasks 的 v1 批次均整笔返回 SQLSTATE 22023 和“升级并导出待同步”；版本 CAS 仍用 40001。纯 Study 计时等非 Prep 批次照常提交。旧缓存页可能仍显示过时的任务选项，但不能破坏新状态。repository.synchronize 会把上述错误持久化为 conflict，保留完整 pending、原 UUID 及顺序，不得丢弃其中 session 或静默以新版本重放。被挡住的混合计时批次保持可导出，在升级客户端的数据中心核对云端回执/同 ID session、保留原计时表单和时长，以原 timer 版本预览恢复，显式略过失效勾选再保存一次；原队列处理依现有导出、确认、复读流程。测试缓存优先旧 PWA 与新页并存，含切换前已成功操作重试。
+3. 浏览器云备份 schema=2 明分 businessRows、可选只读审计附件与版本信息；只将白名单 businessRows 经校验、预览、CAS 合并，接受 v1、legacy 与 outbox 作为来源，未知未来格式拒绝。客户端只读附件留在文件中，服务器拒绝任何上传的事件、覆盖段、提案、批准标记、回执及撤销权；界面仅离线展示来源说明。既有任务保护字段以云端为准，冲突明列；新导入只可建立合法业务状态，出处标为本次恢复观察，不能恢复 voided 身份或复活墓碑。版本/时刻由服务端分配，只为真实业务差异追加当前时刻 restore 事件，空导入不写。不得覆盖既有周结算或按上传时间倒填；无可信基线的旧周保持未知。完整历史只能由所有者从可信数据库备份（含操作回执）与单独 Storage 备份在隔离环境演练后恢复。
+4. 上线后发现错误先关新增写命令/入口，保留最新版可读客户端、数据库策略、历史与回执。保持账户 v1 Prep 写栅栏，禁止降级已启用的校验或删除私表。回退 UI 可用最后兼容版本；必要时暂停 Prep 写入、导出队列并前向修复。灾难恢复、生产迁移、部署及合并均由所有者另行决定。Phase 0 仅回退此文档即可。
 
 ## Dot 每周操作与手册交接
 
@@ -131,4 +147,11 @@ Phase 4 的 docs/DOT_WORKFLOW.md 面向使用网页者，配可访问的页面�
 |[Phase 3 #34](https://github.com/Hikari-wz/Hikari-wz.github.io/issues/34) / #32、#33、审核边界确认|服务端表驱动验证六命令及字段白名单、无效 ID/日期/学期/循环合并/已完成。双浏览器保存待审另端读取；未批准前任务字节相同；末项无效行与回执均不落库；周日晚完成后旧案拒绝，无关计时不致废案。并发二案只能一案动同一任务，刷新/断网重试同内容至多一次，异文同 ID 拒绝。预览/落库逐字段相等。正常撤销留痕，有后续完成、引用或改序则拒绝整批。|
 |[Phase 4 #35](https://github.com/Hikari-wz/Hikari-wz.github.io/issues/35) / #32–34|隔离环境两设备模拟周日取数→粘贴/文件→预览→保存→所有者审核→复读→撤销，覆盖失败与冲突重拟。桌面/平板/320px 手机、显式浅深/跟随系统、键盘、焦点返回、长文本与默认折叠。留脱敏截图、日志、实际版本；另由 Dot 云电脑在测试账户复走并记录结果，未实测留待验。|
 
-后续执行 npm run check、npm run build、python3 scripts/verify.py、npm run test:content、npm run test:browser、npm run test:study、npm run test:academic、npm run test:desk、npm audit；将 Prep/Dot 单测和浏览器用例接入 npm 脚本。隔离 PostgreSQL/Supabase 验证真实事务、RLS、Storage 与并发，模拟数据库不替代权限验收。记录环境、SHA、每项结果和缺失原因。Phase 0 只检查设计文档、链接、基线与差异，不据此认定业务测试或真实 Dot 验收通过。
+### 专项验证分工
+
+- Phase 1 用 PGlite 与扩展的 supabase/tests/rls_rollback.sql 覆盖 anon、authenticated、异账户、私有 core/handler、普通/恢复/混合入口的权限与不变量。尝试改原周、删任务、循环合并、写终态完成、伪造历史与时区，逐项断言 SQLSTATE、零业务/账本差异。用旧版真实 materialize、repository 与缓存壳验证读取、纯计时、被拦混合队列、导出及升级恢复。Study/Academic/Prep/Data 各页结算时，终态不可选，已选后被归档仍恰存一次 session，有效勾选有一条事件。
+- Phase 1/3 在临时真实 PostgreSQL 或隔离 Supabase 上建立两个独立物理连接，同一合成账户。A 持有账户锁并停在提交前，B 发起同任务竞争；用等待屏障确认 B 等锁，再释放 A。分别验证普通完成对提案、二案竞争、同 ID 重试和最后一项失败；比较任务版本、事件、session、提案和回执行数，B 只能得到约定冲突或同一回执。记录后端 PID、提交顺序与断言，销毁测试库。PGlite 负责逻辑与权限负例，单连接测试不能证明锁竞争。
+- Phase 2/3 固定服务端时钟跨周，客户端分别快慢 10 分钟；周日 21:00 规划、周一 08:00 无改动可批准，周日 22:00 完成一项则精确冲突；周日 21:30 提早移出两项，次日历史仍为 3/5。测试旧 snapshotId 在刷新、导入、异账户和过期时不会换成最新版本。create→apply→undo 后比较生效时各分母和普通归档数、审计 ID、此前已结束周；伪造 JSON 附件、重复位置混合终态、已完成行保护和手工整理后重试均需断言。
+- Phase 4 在 CI 日志确认 .github/workflows/pages.yml → npm run test:desk → scripts/test-desk-browser.mjs → await testPrepBrowser(...) 实际执行新夹具。基线已存在此调用，保留单一入口；Phase 1 起将隔离库双连接测试纳入 CI，Phase 3 增加提案竞争用例；与浏览器模拟分别报告。用真实 Dot 测试设备验收另记。
+
+后续运行 npm run check、npm run build、python3 scripts/verify.py、npm run test:content、npm run test:browser、npm run test:study、npm run test:academic、npm run test:desk、npm audit。记录环境、SHA、结果和未验项。本轮仅核对源码、设计与 GitHub 交接，以上为实施验收条件。
