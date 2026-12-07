@@ -32,6 +32,13 @@ jobs:
       - run: npm run test:study
       - run: npm run test:academic
       - run: npm run test:desk
+        env:
+          ROLLING_PREP_SCREENSHOTS: ${{ runner.temp }}/rolling-prep-screenshots
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: rolling-prep-screenshots
+          path: ${{ runner.temp }}/rolling-prep-screenshots
       - name: Build configured cloud release
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:

@@ -21,7 +21,7 @@ begin
   return jsonb_build_object('protocol',2,'serverNow',read_at,'week',wk.week,'timezone',wk.timezone,
     'start',wk.starts_at,'end',wk.ends_at,'pendingTimezone',pending_zone,
     'startedAt',covered.started_at,'initialWeek',covered.initial_week,'initialTimezone',covered.initial_timezone,
-    'upper',covered.last_seq);
+    'upper',covered.last_seq,'writesEnabled',covered.writes_enabled);
 end;
 $$;
 
@@ -66,8 +66,26 @@ begin
 end;
 $$;
 
-revoke all on function desk_private.desk_prep_status(), desk_private.desk_prep_history(text,text,bigint,bigint,integer) from public, anon;
-grant execute on function desk_private.desk_prep_status(), desk_private.desk_prep_history(text,text,bigint,bigint,integer) to authenticated;
+create function desk_private.desk_prep_fingerprints(titles jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  result jsonb;
+begin
+  if auth.uid() is null then raise exception 'Authentication required' using errcode='42501'; end if;
+  if jsonb_typeof(titles) is distinct from 'array' or jsonb_array_length(titles)>100 or
+    exists(select 1 from jsonb_array_elements(titles) t where jsonb_typeof(t)<>'string' or char_length(t#>>'{}')>200) then
+    raise exception 'Invalid Prep import titles' using errcode='22023';
+  end if;
+  select coalesce(jsonb_agg(desk_private.prep_fingerprint(title) order by index),'[]') into result
+    from jsonb_array_elements_text(titles) with ordinality t(title,index);
+  return result;
+end;
+$$;
+
+revoke all on function desk_private.desk_prep_status(), desk_private.desk_prep_history(text,text,bigint,bigint,integer),
+  desk_private.desk_prep_fingerprints(jsonb) from public, anon;
+grant execute on function desk_private.desk_prep_status(), desk_private.desk_prep_history(text,text,bigint,bigint,integer),
+  desk_private.desk_prep_fingerprints(jsonb) to authenticated;
 
 create function public.desk_prep_status() returns jsonb
 language sql security invoker set search_path = '' as $$ select desk_private.desk_prep_status() $$;
@@ -75,6 +93,12 @@ create function public.desk_prep_history(term_id text,course_id text,upper_seq b
 returns jsonb language sql security invoker set search_path = '' as $$
   select desk_private.desk_prep_history(term_id,course_id,upper_seq,after_seq,after_item)
 $$;
-revoke all on function public.desk_prep_status(), public.desk_prep_history(text,text,bigint,bigint,integer) from public, anon;
-grant execute on function public.desk_prep_status(), public.desk_prep_history(text,text,bigint,bigint,integer) to authenticated;
+create function public.desk_prep_fingerprints(titles jsonb) returns jsonb
+language sql security invoker set search_path = '' as $$
+  select desk_private.desk_prep_fingerprints(titles)
+$$;
+revoke all on function public.desk_prep_status(), public.desk_prep_history(text,text,bigint,bigint,integer),
+  public.desk_prep_fingerprints(jsonb) from public, anon;
+grant execute on function public.desk_prep_status(), public.desk_prep_history(text,text,bigint,bigint,integer),
+  public.desk_prep_fingerprints(jsonb) to authenticated;
 commit;

@@ -10,7 +10,8 @@ create table desk_private.prep_coverage (
   initial_week date not null check (extract(isodow from initial_week) = 1),
   baseline_seq bigint not null check (baseline_seq > 0),
   last_seq bigint not null check (last_seq >= baseline_seq),
-  last_accepted_at timestamptz not null check (last_accepted_at >= started_at)
+  last_accepted_at timestamptz not null check (last_accepted_at >= started_at),
+  writes_enabled boolean not null default true
 );
 
 create table desk_private.prep_events (
@@ -50,6 +51,9 @@ create table desk_private.prep_events (
 );
 create index prep_events_scope on desk_private.prep_events(user_id,term_id,course_id,seq,item_index);
 create index prep_events_task on desk_private.prep_events(user_id,task_id,seq,item_index);
+create index prep_events_import_title on desk_private.prep_events
+  (user_id,term_id,course_id,(after_state->>'originalWeek'),initial_title_fingerprint)
+  where initial_title_fingerprint is not null;
 create index prep_events_timezone on desk_private.prep_events(user_id,effective_at,seq,item_index)
   where action = 'timezone';
 

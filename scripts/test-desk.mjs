@@ -387,10 +387,25 @@ test('Rolling Prep fences v1 after activation, preserves prior receipts, and pro
     assert.deepEqual(history.events.map(event=>event.action),['baseline','complete']);
     assert.equal(history.events[1].after.originalWeek,task.payload.week);
     assert.equal(history.events[1].after.originBasis,'observed');
+    const restored = {...task, id:'restored-archived', expected:null, ordinal:2,
+      payload:{...task.payload,id:'restored-archived',disposition:'archived',reason:'备份中的归档原因'}};
+    const restore = {type:'restore',actions:[{id:restored.id,expected:null,action:'create'}]};
+    await assert.rejects(v2(randomUUID(),[{...restored,payload:{...restored.payload,disposition:'voided'}}],restore),{code:'22023'});
+    await v2(randomUUID(),[restored],restore);
+    const afterRestore = (await fixture.snapshot(userA)).find(row=>row.id===restored.id).payload;
+    assert.equal(afterRestore.disposition,'archived');
+    assert.equal(afterRestore.originBasis,'observed');
+    assert.equal(afterRestore.originalWeek,task.payload.week);
     const settings = before.find(row=>row.kind==='settings');
     await fixture.commit(userA,randomUUID(),[{...settings,expected:settings.version,payload:{...settings.payload,timezone:'UTC'}}]);
     const nextStatus = (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
     assert.equal(nextStatus.pendingTimezone,'UTC');
+    assert.equal(nextStatus.writesEnabled,true);
+    await assert.rejects(fixture.as(userA, 'select desk_private.set_rolling_prep_writes($1,false)', [userA]), {code:'42501'});
+    await fixture.db.query('select desk_private.set_rolling_prep_writes($1,false)', [userA]);
+    assert.deepEqual(await v2(operationId,[change],command),receipt);
+    await assert.rejects(v2(randomUUID(),[change],command),{code:'55000'});
+    assert.equal((await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status.writesEnabled,false);
     assert.equal((await fixture.as(userB, 'select public.desk_prep_status() as status')).rows[0].status.protocol,1);
     await assert.rejects(fixture.as(userA, 'select * from desk_private.prep_events'),{code:'42501'});
   } finally {

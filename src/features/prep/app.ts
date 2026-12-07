@@ -57,6 +57,7 @@ let refreshGeneration = 0;
 let sessionOwner = '';
 const openWeeks = new Set<string>();
 let planning: Extract<PrepStatus, { protocol: 2 }> | undefined;
+const prepWritesPaused = () => planning?.writesEnabled === false;
 const dispositionLabel = { active: '待完成', archived: '已归档', merged: '已合并', voided: '已撤销新增' };
 
 const currentMonday = () => planning?.week ?? monday(localClock(Date.now(), data.settings.timezone).day);
@@ -348,7 +349,9 @@ async function renderHistory(host: HTMLElement, scope: { termId: string; courseI
       const history = element('ul');
       for (const row of changes) {
         const title = tasksOf(data).find(task => task.id === row.after.id)?.title ?? row.after.id;
-        history.append(element('li', '', `${title} · ${row.before!.week} → ${row.after.week} · ${row.reason}`));
+        const action = row.action === 'archive' ? '归档' : row.action === 'merge' ? '合并' :
+          `${row.before!.week} → ${row.after.week}`;
+        history.append(element('li', '', `${title} · ${action} · ${row.reason}`));
       }
       host.append(history);
     }
@@ -398,7 +401,7 @@ function courseControl(state: DeskData) {
 
 function taskActions(task: PrepTask, detail = false) {
   const actions = element('div', 'prep-task-actions');
-  if (prepDisposition(task) !== 'active') return actions;
+  if (prepDisposition(task) !== 'active' || prepWritesPaused()) return actions;
   if (planning && task.done) return actions;
   if (!task.done) add(actions, button('计时', 'task-timer', { id: task.id, focusKey: `task-timer-${task.id}` }));
   add(actions, button('编辑', 'task-edit', { id: task.id, focusKey: `task-edit-${task.id}` }));
@@ -430,7 +433,7 @@ function taskItem(task: PrepTask, detail = false) {
   const checkbox = element('input');
   checkbox.type = 'checkbox';
   checkbox.checked = task.done;
-  checkbox.disabled = taskControlsBusy();
+  checkbox.disabled = taskControlsBusy() || prepWritesPaused();
   checkbox.dataset.action = 'task-toggle';
   checkbox.dataset.id = task.id;
   checkbox.dataset.focusKey = `task-toggle-${task.id}`;
@@ -440,7 +443,7 @@ function taskItem(task: PrepTask, detail = false) {
   if (planning) {
     const origin = prepOriginBasis(task) === 'observed' ? '首次观察周' : '原定周';
     const disposition = prepDisposition(task);
-    add(copy, element('small', 'study-muted',
+    add(copy, element('small', 'study-muted prep-task-meta',
       `${origin} ${prepOriginalWeek(task)} · 执行周 ${task.week}` +
       (disposition === 'active' ? '' : ` · ${dispositionLabel[disposition]}：${task.reason}`) +
       (task.estimateMinutes ? ` · 估时 ${task.estimateMinutes} 分钟` : '')));
@@ -546,7 +549,7 @@ function renderHome(state: DeskData) {
     const courseBacklog = ids.map(courseId => ({
       courseId, count: backlogTasks(tasksOf(state), { termId: route.termId, courseId }, planning!.week).length,
     })).filter(item => item.count);
-    const pool = element('details', 'study-card prep-week-section');
+    const pool = element('details', 'study-card prep-week-section prep-rolling-section');
     pool.append(element('summary', '', `待补学池（${courseBacklog.reduce((total, item) => total + item.count, 0)} 项）`));
     for (const { courseId, count } of courseBacklog) {
       pool.append(link(`${courseLabel(state, courseId)} · ${count} 项`, routeUrl({ courseId }), 'study-action'));
@@ -623,8 +626,9 @@ function renderRoutes(state: DeskData, courseId: string) {
     addHere.dataset.week = week;
     add(summary, summaryCopy, addHere);
     details.append(summary, taskList(tasks, true));
-    if (planning && week === planning.week && tasks.some(prepTaskIsActionable)) {
-      const organize = button('整理本周排序', 'task-organize', { id: courseId, focusKey: 'task-organize' });
+    if (planning && !prepWritesPaused() && week === planning.week && tasks.some(prepTaskIsActionable)) {
+      const organize = button('整理本周排序', 'task-organize',
+        { id: courseId, focusKey: 'task-organize', className: 'study-action prep-organize' });
       organize.dataset.week = week;
       details.append(organize);
     }
@@ -633,23 +637,24 @@ function renderRoutes(state: DeskData, courseId: string) {
   section.append(weekList);
   if (planning) {
     const scope = { termId: route.termId, courseId };
+    const rollingSections = element('div', 'prep-rolling-sections');
     const clock = localClock(Date.parse(planning.serverNow), planning.timezone);
     if (clock.day === shiftDay(planning.week, 6) && clock.minute >= 21 * 60) {
       const candidates = tasksFor(state, scope.termId, scope.courseId, planning.week).filter(prepTaskIsActionable);
       if (candidates.length) {
-        const sunday = element('details', 'prep-week-section');
+        const sunday = element('details', 'prep-week-section prep-rolling-section');
         sunday.append(element('summary', '', `周日计划 · 本周尚未完成（${candidates.length} 项）`),
           element('p', 'study-muted', '这些任务仍在本周执行。选择改期可安排到后续周次。'), taskList(candidates));
-        section.append(sunday);
+        rollingSections.append(sunday);
       }
     }
     const backlog = backlogTasks(tasksOf(state), scope, planning.week);
-    const pool = element('details', 'prep-week-section');
+    const pool = element('details', 'prep-week-section prep-rolling-section');
     pool.append(element('summary', '', `待补学池（${backlog.length} 项）`));
     pool.append(backlog.length ? taskList(backlog) : element('p', 'study-muted', '没有来自过去执行周的未完成任务。'));
-    section.append(pool);
-    const history = element('details', 'prep-week-section');
-    const body = element('div');
+    rollingSections.append(pool);
+    const history = element('details', 'prep-week-section prep-rolling-section');
+    const body = element('div', 'prep-history-body');
     body.setAttribute('aria-live', 'polite');
     const planningStatus = planning;
     const selectedWeek = route.week;
@@ -657,10 +662,12 @@ function renderRoutes(state: DeskData, courseId: string) {
     history.addEventListener('toggle', () => {
       if (history.open && !body.hasChildNodes()) void renderHistory(body, scope, selectedWeek, planningStatus);
     });
-    section.append(history);
-    section.append(element('p', 'study-muted', `规划时区 ${planning.timezone}` +
+    rollingSections.append(history);
+    rollingSections.append(element('p', 'study-muted', `规划时区 ${planning.timezone}` +
       (planning.pendingTimezone ? ` · 下周生效 ${planning.pendingTimezone}` : '') +
-      (planning.stale ? ' · 使用上次确认的周界' : '')));
+      (planning.stale ? ' · 使用上次确认的周界' : '') +
+      (prepWritesPaused() ? ' · 备考写入已暂停，历史仍可查看' : '')));
+    section.append(rollingSections);
   }
   return section;
 }
@@ -741,10 +748,13 @@ function reflectTaskControls() {
   const busy = taskControlsBusy();
   content.setAttribute('aria-busy', String(busy));
   content.querySelectorAll<HTMLInputElement>('input[data-action="task-toggle"]').forEach(input => {
-    input.disabled = busy;
+    input.disabled = busy || prepWritesPaused();
+  });
+  content.querySelectorAll<HTMLButtonElement>('button[data-action="task-add"]').forEach(control => {
+    control.disabled = prepWritesPaused();
   });
   const importButton = root.querySelector<HTMLButtonElement>('[data-action="import-open"]');
-  if (importButton) importButton.disabled = busy || blocked || !data;
+  if (importButton) importButton.disabled = busy || blocked || !data || prepWritesPaused();
 }
 
 function warnBeforeUnacceptedToggle(event: BeforeUnloadEvent) {
@@ -753,6 +763,7 @@ function warnBeforeUnacceptedToggle(event: BeforeUnloadEvent) {
 
 async function commit(change: (state: DeskData) => void, message: string | (() => string), toggle = false, intent?: PrepWrite) {
   if (!repository || blocked) throw new Error('当前页面已不能写入私人数据，请重新打开。');
+  if (prepWritesPaused()) throw new Error('备考写入已暂停，可继续查看历史。');
   if (taskControlsBusy()) throw new Error('正在处理任务，请稍候。');
   savingTask = true;
   reflectTaskControls();
@@ -964,14 +975,18 @@ async function deleteTask(id: string) {
 }
 
 async function toggleTask(id: string, done: boolean) {
+  const shown = tasksOf(data).find(taskId(id));
   await commit(state => {
     const current = (state.prepTasks ?? []).find(taskId(id));
     if (!current || prepDisposition(current) !== 'active') throw new Error('任务已在另一个窗口变更，请刷新后重试。');
+    if (planning && JSON.stringify(shown) !== JSON.stringify(current)) throw new Error('任务已变化，请核对后重新勾选。');
     current.done = done;
   }, done ? '任务已完成。' : '任务已标记为未完成。', true, { type: 'manual', action: done ? 'complete' : 'reopen' });
 }
 
 async function moveTask(id: string, direction: -1 | 1) {
+  const shown = tasksOf(data).find(taskId(id));
+  const scope = shown && tasksFor(data, shown.termId, shown.courseId, shown.week);
   await commit(state => {
     const current = (state.prepTasks ?? []).find(taskId(id));
     if (!current) throw new Error('任务已在另一个窗口变更。');
@@ -979,6 +994,9 @@ async function moveTask(id: string, direction: -1 | 1) {
       .filter(item => item.termId === current.termId && item.courseId === current.courseId && item.week === current.week)
       .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id));
     if (planning) {
+      if (JSON.stringify(tasksFor(state, current.termId, current.courseId, current.week)) !== JSON.stringify(scope)) {
+        throw new Error('排序组已变化，请刷新后重试。');
+      }
       const active = list.filter(task => prepDisposition(task) === 'active');
       const movable = active.filter(prepTaskIsActionable);
       if (movable.some(task => active.some(other => other.id !== task.id && other.position === task.position))) {
@@ -1101,6 +1119,19 @@ function originalImportKeys(rows: HistoryRow[]) {
     ? [prepOriginalWeek(row.after) + '\0' + row.initialTitleFingerprint] : []));
 }
 
+async function importFingerprints(titles: string[]) {
+  const unique = [...new Set(titles.filter(title => title.length <= 200))];
+  const fingerprints = new Map<string, string>();
+  for (let start = 0; start < unique.length && !blocked; start += 100) {
+    const batch = unique.slice(start, start + 100);
+    const { data: values, error } = await client().rpc('desk_prep_fingerprints', { titles: batch });
+    if (error) throw error;
+    if (!Array.isArray(values) || values.length !== batch.length) throw new Error('来源标题指纹响应异常。');
+    batch.forEach((title, index) => fingerprints.set(title, values[index]));
+  }
+  return fingerprints;
+}
+
 function sameCurrentImportTitle(task: PrepTask, termId: string, courseId: string, week: string, title: string) {
   return task.termId === termId && task.courseId === courseId && task.week === week &&
     normalizedTitle(task.title) === normalizedTitle(title);
@@ -1127,6 +1158,9 @@ async function analyzeImport(
     [...deleted].some(id => id.startsWith(prefix));
   const byId = new Map(tasks.map(task => [task.id, task]));
   const original = planning ? originalImportKeys(await historyRows({ termId, courseId }, planning)) : new Set<string>();
+  const fingerprints = planning ? await importFingerprints([
+    ...result.tasks.filter(task => task.generated).map(task => task.title), ...existing.map(task => task.title),
+  ]) : new Map<string, string>();
   const rows: ImportAnalysis[] = [];
   const seenIds = new Set<string>();
   const seenGeneratedTitles = new Set<string>();
@@ -1136,8 +1170,10 @@ async function analyzeImport(
     const missingId = task.generated;
     const sameId = byId.get(id);
     const scope = week + '\u0000' + normalizedTitle(task.title);
-    const sameTitle = missingId && (existing.some(item => sameCurrentImportTitle(item, termId, courseId, week, task.title)) ||
-      original.has(week + '\0' + await importHash(normalizedTitle(task.title))));
+    const fingerprint = fingerprints.get(task.title);
+    const sameTitle = missingId && (existing.some(item => item.week === week &&
+      (fingerprint ? fingerprints.get(item.title) === fingerprint : sameCurrentImportTitle(item, termId, courseId, week, task.title))) ||
+      (fingerprint && original.has(week + '\0' + fingerprint)));
     let state: ImportAnalysis['state'] = missingId && hasHistory ? 'select' : 'add';
     let reason = missingId
       ? hasHistory
@@ -1313,9 +1349,13 @@ async function openImportPreview(text: string, sourceFile: File) {
       const original = latestPlan?.protocol === 2
         ? originalImportKeys(await historyRows({ termId: targetTermId, courseId: targetCourseId }, latestPlan))
         : new Set<string>();
+      const fingerprints = latestPlan?.protocol === 2
+        ? await importFingerprints(selectedRows.filter(row => row.missingId).map(row => row.task.title))
+        : new Map<string, string>();
       const known = new Set<string>();
       for (const row of selectedRows) {
-        if (row.missingId && original.has(row.week + '\0' + await importHash(normalizedTitle(row.task.title)))) known.add(row.id);
+        const fingerprint = fingerprints.get(row.task.title);
+        if (row.missingId && fingerprint && original.has(row.week + '\0' + fingerprint)) known.add(row.id);
       }
       await commit(state => {
         const list = state.prepTasks ??= [];
@@ -1435,7 +1475,7 @@ async function refresh() {
       return;
     }
     const changedPlan = nextPlan?.protocol === 2 && (!planning || nextPlan.week !== planning.week ||
-      nextPlan.upper !== planning.upper || nextPlan.stale !== planning.stale);
+      nextPlan.upper !== planning.upper || nextPlan.stale !== planning.stale || nextPlan.writesEnabled !== planning.writesEnabled);
     if (nextPlan?.protocol === 2) planning = nextPlan;
     if (JSON.stringify(latest) !== JSON.stringify(data) || changedPlan) {
       data = latest;

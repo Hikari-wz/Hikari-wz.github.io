@@ -57,16 +57,18 @@ export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<str
     if (rolling && row.kind === 'prepTasks' && !equal(old?.payload ?? null, row.payload)) {
       const incoming = row.payload as PrepTask;
       const current = old?.payload as PrepTask | undefined;
-      if (!current && prepDisposition(incoming) === 'active') {
+      if (!current && prepDisposition(incoming) !== 'voided') {
         delete incoming.originalWeek;
         delete incoming.originBasis;
-        delete incoming.disposition;
-        incoming.position = Math.max(-1, ...[...target.values()].filter(candidate => {
-          if (candidate.kind !== 'prepTasks') return false;
-          const task = candidate.payload as PrepTask;
-          return task.termId === incoming.termId && task.courseId === incoming.courseId && task.week === incoming.week &&
-            prepDisposition(task) === 'active';
-        }).map(candidate => (candidate.payload as PrepTask).position)) + 1;
+        if (prepDisposition(incoming) === 'active') {
+          delete incoming.disposition;
+          incoming.position = Math.max(-1, ...[...target.values()].filter(candidate => {
+            if (candidate.kind !== 'prepTasks') return false;
+            const task = candidate.payload as PrepTask;
+            return task.termId === incoming.termId && task.courseId === incoming.courseId && task.week === incoming.week &&
+              prepDisposition(task) === 'active';
+          }).map(candidate => (candidate.payload as PrepTask).position)) + 1;
+        }
       } else {
         const editable = ({ title, notes, estimateMinutes, originalWeek, originBasis, disposition, ...protectedFields }: PrepTask) =>
           protectedFields;

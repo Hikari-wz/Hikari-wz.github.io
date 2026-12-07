@@ -365,7 +365,8 @@ export function createTimerBar(root: HTMLElement, content: HTMLElement, options:
           state.sessions.push(record);
           state.timer = null;
         }, intent);
-        const reasons = { missing: '已不存在', terminal: '已处置', done: '已完成', scope: '执行周或课程已变更', changed: '已变更' };
+        const reasons = { missing: '已不存在', terminal: '已处置', done: '已完成', scope: '执行周或课程已变更',
+          changed: '已变更', paused: '备考写入已暂停' };
         for (const skipped of ('skipped' in saved ? saved.skipped : undefined) ?? []) {
           unavailable.push((selectedTasks.find(task => task.id === skipped.id)?.title ?? skipped.id) + '（' + reasons[skipped.reason] + '）');
         }

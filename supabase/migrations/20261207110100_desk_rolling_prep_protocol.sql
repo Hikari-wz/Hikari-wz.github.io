@@ -28,6 +28,12 @@ language sql immutable set search_path = '' as $$
     )) end;
 $$;
 
+create function desk_private.prep_fingerprint(p_title text) returns text
+language sql immutable strict set search_path = '' as $$
+  select encode(sha256(convert_to(
+    regexp_replace(lower(normalize(p_title,NFKC)),'[[:space:][:punct:]]','','g'),'UTF8')),'hex');
+$$;
+
 create function desk_private.prep_day_start(p_day date, p_timezone text) returns timestamptz
 language plpgsql stable set search_path = '' as $$
 declare
@@ -99,16 +105,25 @@ begin
     raise exception 'Legacy Prep rows contain reserved fields; inspect before enabling' using errcode='22023';
   end if;
   started := clock_timestamp();
-  insert into desk_private.prep_coverage values
+  insert into desk_private.prep_coverage
+    (user_id,protocol,started_at,initial_timezone,initial_week,baseline_seq,last_seq,last_accepted_at) values
     (p_uid,2,started,zone,date_trunc('week',started at time zone zone)::date,1,1,started);
   insert into desk_private.prep_events
     (user_id,seq,item_index,operation_id,task_id,term_id,course_id,action,accepted_at,planning_timezone,
      after_version,after_state,initial_title_fingerprint)
   select p_uid,1,row_number() over(order by id)-1,op,id,payload->>'termId',payload->>'courseId','baseline',
     started,zone,version,desk_private.prep_state(payload),
-    case when payload ? 'sourceKey' then encode(sha256(convert_to(
-      regexp_replace(lower(normalize(payload->>'title',NFKC)),'[[:space:][:punct:]]','','g'),'UTF8')),'hex') end
+    case when payload ? 'sourceKey' then desk_private.prep_fingerprint(payload->>'title') end
   from public.desk_entities where user_id=p_uid and kind='prepTasks' and not deleted;
+end;
+$$;
+
+create function desk_private.set_rolling_prep_writes(p_uid uuid,p_enabled boolean) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform pg_advisory_xact_lock(hashtextextended(p_uid::text,0));
+  update desk_private.prep_coverage set writes_enabled=p_enabled where user_id=p_uid;
+  if not found then raise exception 'No Rolling Prep coverage for this account' using errcode='22023'; end if;
 end;
 $$;
 
@@ -178,8 +193,10 @@ end;
 $$;
 
 revoke all on function desk_private.prep_state(jsonb),
+  desk_private.prep_fingerprint(text),
   desk_private.prep_day_start(date,text), desk_private.prep_week(uuid,timestamptz),
   desk_private.enable_rolling_prep(uuid),
+  desk_private.set_rolling_prep_writes(uuid,boolean),
   desk_private.prep_capture_timezone(uuid,uuid,bigint,integer,timestamptz,text,text,timestamptz)
   from public, anon, authenticated;
 revoke all on function desk_private.desk_commit(uuid,jsonb) from public, anon;

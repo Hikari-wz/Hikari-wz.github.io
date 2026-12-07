@@ -31,6 +31,13 @@ try {
   await installDeskSchema(sql => observer.query(sql));
   await observer.query(await readFile('supabase/tests/rls_rollback.sql', 'utf8'));
   console.log('SQL rollback suite passed on real PostgreSQL.');
+  const boundary = (await observer.query(`
+    select desk_private.prep_day_start(date '2027-01-04','Asia/Shanghai') as new_year,
+      extract(epoch from desk_private.prep_day_start(date '2027-03-15','America/New_York')
+        - desk_private.prep_day_start(date '2027-03-08','America/New_York'))/3600 as dst_hours
+  `)).rows[0];
+  assert.equal(boundary.new_year.toISOString(), '2027-01-03T16:00:00.000Z');
+  assert.equal(Number(boundary.dst_hours), 167);
   const { data } = academic();
   data.prepTasks = ['task-a', 'task-b', 'task-c'].map((id, position) => ({
     id, position, courseId: 'school-0', termId: 'term-test', week: '2026-12-28',

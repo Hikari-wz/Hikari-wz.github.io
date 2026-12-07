@@ -72,7 +72,7 @@ type OnLocalCommit = (data: DeskData) => void;
 export type PrepWrite = { type: 'manual'; action: PrepAction; reason?: string }
   | { type: 'import' | 'restore' }
   | { type: 'timerFinish'; selections: { id: string; expected: number }[]; expectedTimer?: number };
-type SkippedTask = { id: string; reason: 'missing' | 'terminal' | 'done' | 'scope' | 'changed' };
+type SkippedTask = { id: string; reason: 'missing' | 'terminal' | 'done' | 'scope' | 'changed' | 'paused' };
 type CommandReceipt = { skipped: SkippedTask[] };
 type WriteResult = { data: DeskData; outcome: WriteOutcome; skipped?: SkippedTask[] };
 export type { PrepStatus } from './cache.ts';

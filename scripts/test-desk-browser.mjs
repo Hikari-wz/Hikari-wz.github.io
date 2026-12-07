@@ -127,6 +127,10 @@ const server=createServer(async(req,res)=>{
         return send(200, (await database.as(id,'select public.desk_prep_history($1,$2,$3,$4,$5) as data',
           [input.term_id,input.course_id,input.upper_seq,input.after_seq,input.after_item])).rows[0].data);
       }
+      if (url.pathname.endsWith('/desk_prep_fingerprints')) {
+        return send(200, (await database.as(id,'select public.desk_prep_fingerprints($1) as data',
+          [JSON.stringify(input.titles)])).rows[0].data);
+      }
       if (url.pathname.endsWith('/desk_commit_v2')) {
         return send(200, (await database.as(id,'select public.desk_commit_v2($1,$2,$3) as data',
           [input.operation_id,JSON.stringify(input.changes),JSON.stringify(input.command)])).rows[0].data);
@@ -430,7 +434,7 @@ try {
   assert.deepEqual(errors,[]);
   assert.ok(await a.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   console.log('Logout privacy, different-account cache isolation and mobile-width layout verified.');
-  if (!process.env.ROLLING_PREP_BROWSER_ONLY) await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
+  await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
   await testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy });
 } finally {
   await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await database.db.close();

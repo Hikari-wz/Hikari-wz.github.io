@@ -55,6 +55,7 @@ declare
   tail numeric;
   skip_reason text;
   members jsonb;
+  fingerprint text;
 begin
   if uid is null then raise exception 'Authentication required' using errcode='42501'; end if;
   if operation_id is null or jsonb_typeof(changes) is distinct from 'array' or
@@ -111,6 +112,9 @@ begin
   ) or exists(select 1 from jsonb_array_elements(changes) c group by c->>'kind',c->>'id' having count(*)>1) then
     raise exception 'Invalid v2 change' using errcode='22023';
   end if;
+  if not covered.writes_enabled and exists(
+    select 1 from jsonb_array_elements(changes) c where c->>'kind'='prepTasks'
+  ) then raise exception '备考写入已暂停。待同步操作会保留，恢复后可按原请求重试。' using errcode='55000'; end if;
   if exists(select 1 from jsonb_array_elements(changes) c
     where op_type in ('manual','import') and c->>'kind' <> 'prepTasks')
   then raise exception 'Prep command cannot change other business rows' using errcode='22023';
@@ -166,6 +170,7 @@ begin
       select * into before_row from public.desk_entities e
         where e.user_id=uid and e.kind='prepTasks' and e.id=selected->>'id';
       skip_reason := case
+        when not covered.writes_enabled then 'paused'
         when not found or before_row.deleted then 'missing'
         when coalesce(before_row.payload->>'disposition','active')<>'active' then 'terminal'
         when (before_row.payload->>'done')::boolean then 'done'
@@ -230,16 +235,44 @@ begin
       raise exception 'Invalid Prep task payload' using errcode='22023';
     end if;
     old_state := desk_private.prep_state(before_task);
+    fingerprint := null;
 
     if before_task is null then
-      if action_name<>'create' or next_task ?| array['originalWeek','originBasis','disposition','reason','mergedInto']
+      if action_name<>'create' or next_task ?| array['originalWeek','originBasis']
+        or (op_type<>'restore' and next_task ?| array['disposition','reason','mergedInto'])
         or (op_type='manual' and ((next_task->>'done')::boolean or next_task ? 'sourceKey')) or
         (op_type='import' and not (next_task ? 'sourceKey')) then
         raise exception 'Invalid task creation' using errcode='22023';
       end if;
+      if op_type='restore' then
+        if (next_task ? 'disposition' and coalesce(next_task->>'disposition','') not in ('active','archived','merged'))
+          or (coalesce(next_task->>'disposition','active')='active' and next_task ?| array['reason','mergedInto'])
+          or (next_task->>'disposition' in ('archived','merged') and (
+            (next_task->>'done')::boolean or jsonb_typeof(next_task->'reason') is distinct from 'string'
+            or length(btrim(next_task->>'reason')) not between 1 and 500
+            or (next_task->>'disposition'='archived' and next_task ? 'mergedInto')
+            or (next_task->>'disposition'='merged' and
+              (jsonb_typeof(next_task->'mergedInto') is distinct from 'string' or next_task->>'mergedInto'=task_id))
+          )) then raise exception 'Invalid restored task disposition' using errcode='22023'; end if;
+      end if;
       if op_type<>'restore' then perform desk_private.prep_require_target(uid,next_task,null); end if;
+      if next_task ? 'sourceKey' then
+        fingerprint := desk_private.prep_fingerprint(next_task->>'title');
+      end if;
+      if op_type='import' and next_task->>'sourceKey' ~ '^prep-w[1-9][0-9]*-[a-z0-9]+$' and (
+        exists(select 1 from desk_private.prep_events e where e.user_id=uid and e.term_id=next_task->>'termId'
+          and e.course_id=next_task->>'courseId' and e.after_state->>'originalWeek'=next_task->>'week'
+          and e.initial_title_fingerprint=fingerprint)
+        or exists(select 1 from public.desk_entities e where e.user_id=uid and e.kind='prepTasks' and not e.deleted
+          and e.payload->'termId'=next_task->'termId' and e.payload->'courseId'=next_task->'courseId'
+          and e.payload->'week'=next_task->'week' and desk_private.prep_fingerprint(e.payload->>'title')=fingerprint)
+        or exists(select 1 from jsonb_array_elements(event_records) e
+          where e->'after'->'termId'=next_task->'termId' and e->'after'->'courseId'=next_task->'courseId'
+          and e->'after'->'week'=next_task->'week' and e->>'fingerprint'=fingerprint)
+      ) then raise exception '已有同一周的来源任务，请重新预览导入。' using errcode='40001'; end if;
       next_task := next_task || jsonb_build_object('originalWeek',next_task->>'week',
-        'originBasis',case when op_type='restore' then 'observed' else 'created' end,'disposition','active');
+        'originBasis',case when op_type='restore' then 'observed' else 'created' end,
+        'disposition',coalesce(next_task->>'disposition','active'));
     else
       if coalesce(before_task->>'disposition','active')<>'active'
         or (op_type='restore' and (before_task->>'done')::boolean) then
@@ -304,7 +337,7 @@ begin
       next_task := next_task || jsonb_build_object('originalWeek',old_state->'originalWeek',
         'originBasis',old_state->'originBasis','disposition',coalesce(next_task->>'disposition','active'));
     end if;
-    if action_name in ('create','reschedule') then
+    if action_name in ('create','reschedule') and next_task->>'disposition'='active' then
       select coalesce(max(pos),-1) into tail from (
         select (e.payload->>'position')::numeric as pos from public.desk_entities e
           where e.user_id=uid and e.kind='prepTasks' and not e.deleted
@@ -325,8 +358,7 @@ begin
     event_records := event_records || jsonb_build_array(jsonb_build_object(
       'id',task_id,'action',case when op_type in ('import','restore','timerFinish') then op_type else action_name end,
       'reason',task_reason,'before',old_state,'after',new_state,'version',before_row.version,
-      'fingerprint',case when before_task is null and next_task ? 'sourceKey' then encode(sha256(convert_to(
-        regexp_replace(lower(normalize(next_task->>'title',NFKC)),'[[:space:][:punct:]]','','g'),'UTF8')),'hex') end,
+      'fingerprint',fingerprint,
       'fields',(select coalesce(jsonb_agg(k order by k),'[]') from jsonb_object_keys(next_task||coalesce(before_task,'{}')) k
         where next_task->k is distinct from before_task->k)));
     normalized := normalized || jsonb_build_array(item || jsonb_build_object('payload',next_task));

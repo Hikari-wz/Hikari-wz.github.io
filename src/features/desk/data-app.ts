@@ -187,16 +187,31 @@ if (!cloudEnabled) {
       save.type = 'button';
       save.className = 'study-action primary';
       save.textContent = '确认恢复计时';
+      const remaining = document.createElement('button');
+      remaining.type = 'button';
+      remaining.className = 'study-action';
+      remaining.textContent = '查看队列中的其他业务记录';
+      remaining.hidden = true;
+      remaining.addEventListener('click', () => void run(async () => {
+        await fresh();
+        choices = {};
+        renderPreview();
+      }));
       save.addEventListener('click', () => void run(async () => {
         const recovered = await repository.recoverTimer(session, timer, original.version, selections);
         if (recovered.outcome !== 'confirmed') throw new Error('恢复请求已保留，尚未确认云端结果。');
         const skipped = recovered.skipped?.map(task => task.id + '（' + task.reason + '）') ?? [];
         setMessage('云端已确认学习记录。' + (skipped.length ? '已略过任务：' + skipped.join('、') : ''));
         timerBar.sync(recovered.data);
-        recovery.replaceChildren();
-        area.replaceChildren();
+        if (cache.pending.length > 1) {
+          save.remove();
+          remaining.hidden = false;
+        } else {
+          recovery.replaceChildren();
+          area.replaceChildren();
+        }
       }));
-      recovery.replaceChildren(copy, save);
+      recovery.replaceChildren(copy, save, remaining);
       area.replaceChildren(recovery);
       return true;
     }

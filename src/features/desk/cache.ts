@@ -10,6 +10,7 @@ export type DeskCommand = { type: 'manual' | 'import' | 'restore'; actions: Task
 export type PrepStatus = { protocol: 1 } | {
   protocol: 2; serverNow: string; week: string; timezone: string; start: string; end: string;
   pendingTimezone: string | null; startedAt: string; initialWeek: string; initialTimezone: string; upper: number;
+  writesEnabled: boolean;
   stale?: true;
 };
 export type CommandQueue = { pending: (Pending & { command: DeskCommand })[]; conflict?: string;

@@ -631,6 +631,7 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
   const phone = await mobile.newPage();
   const oldStudy = await legacy.newPage();
   for (const page of [desktop, phone, oldStudy]) page.setDefaultTimeout(15_000);
+  desktop.on('dialog', dialog => dialog.accept());
   const synced = page => page.locator('[data-sync]').filter({ hasText: '已同步' }).waitFor();
   const currentRows = () => database.snapshot(userA);
   const cmd = async (changes, command, id = randomUUID()) => (await database.as(userA,
@@ -658,8 +659,9 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
   const archive = seedTask('rolling-archive', '合成归档任务', week, 101);
   const merge = seedTask('rolling-merge', '合成重复练习', week, 102);
   const mergeTarget = seedTask('rolling-target', '合成保留练习', week, 103);
+  const protectedDone = { ...seedTask('rolling-completed', '合成保留完成位', week, 1), done: true };
   const offlineTask = seedTask('rolling-offline', '合成旧版离线勾选', week, 104);
-  (state.prepTasks ??= []).push(backlog, archive, merge, mergeTarget, offlineTask, ...taskPairs.flat());
+  (state.prepTasks ??= []).push(backlog, archive, merge, mergeTarget, protectedDone, offlineTask, ...taskPairs.flat());
   const offlineTimer = { id: randomUUID(), subjectId: scope.courseId, day: today,
     startedAt: Date.now() - 180_000, elapsedMs: 180_000, runningSince: null };
   state.timer = offlineTimer;
@@ -679,7 +681,7 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
       const legacyDialog = oldStudy.locator('dialog[open]');
       await legacyDialog.getByRole('checkbox', { name: offlineTask.title }).check();
       await legacy.setOffline(true);
-      await button(legacyDialog, '保存学习记录').click();
+      await button(legacyDialog, '保存计时记录').click();
       await legacyDialog.waitFor({ state: 'hidden' });
     } finally {
       useNewBuild();
@@ -697,6 +699,7 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
     await oldStudy.locator('[data-sync]').filter({ hasText: '冲突' }).waitFor();
     assert.equal(materialize(await currentRows()).sessions.some(session => session.id === offlineTimer.id), false);
     const recovery = await legacy.newPage();
+    recovery.setDefaultTimeout(15_000);
     recovery.on('dialog', dialog => dialog.accept());
     await recovery.goto('/desk/data/');
     await recovery.locator('[data-sync]').filter({ hasText: '冲突' }).waitFor();
@@ -707,6 +710,7 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
     const exported = JSON.parse(await readFile(outboxFile, 'utf8'));
     assert.equal(exported.cache.pending.length, 1);
     assert.ok(exported.cache.pending[0].changes.some(row => row.id === offlineTimer.id && row.kind === 'sessions'));
+    await recovery.locator('[data-discard]').locator('xpath=ancestor::details[1]').locator('summary').click();
     await recovery.locator('[data-discard]').click();
     await synced(recovery);
     await recovery.locator('input[data-source]').setInputFiles(outboxFile);
@@ -725,8 +729,9 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
 
     await login(desktop, 'a@example.test', detail);
     await login(phone, 'a@example.test', detail);
-    const pool = desktop.locator('details').filter({ has: desktop.getByText(/^待补学池（/) });
-    await pool.locator('summary').click();
+    const poolSummary = desktop.locator('summary').filter({ hasText: /^待补学池（/ });
+    const pool = poolSummary.locator('..');
+    await poolSummary.click();
     assert.equal(await pool.locator('[data-task-id=rolling-backlog]').count(), 1);
     await pool.locator('[data-task-id=rolling-backlog]').getByRole('button', { name: '结转' }).click();
     const move = desktop.locator('dialog[open]');
@@ -754,6 +759,50 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
     await mergeDialog.waitFor({ state: 'hidden' });
     assert.match(await task(desktop, merge.id).innerText(), /已合并/);
 
+    const protectedBefore = (await currentRows()).find(row => row.id === protectedDone.id);
+    await button(desktop, '整理本周排序').click();
+    await desktop.locator('#prep-status').filter({ hasText: '本周排序已整理' }).waitFor();
+    assert.deepEqual((await currentRows()).find(row => row.id === protectedDone.id), protectedBefore);
+
+    const markup = (notes, done) => Buffer.from(`# 高等数学期末备考计划
+
+| id | week | type | title | scope | status | notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| | W1 | 新学 | 合成来源、练习 | 章节一 | ${done ? '已完成' : '待办'} | ${notes} |
+`);
+    const chooseMarkdown = (notes, done) => desktop.locator('[data-import-file]').setInputFiles({
+      name: 'rolling-synthetic.md', mimeType: 'text/markdown', buffer: markup(notes, done),
+    });
+    await chooseMarkdown('合成初版说明', false);
+    const importDialog = desktop.locator('dialog[open]');
+    await importDialog.locator('[data-import-item]').first().check();
+    await button(importDialog, '确认导入').click();
+    await importDialog.waitFor({ state: 'hidden' });
+    const importedTask = materialize(await currentRows()).prepTasks.find(item => item.title === '合成来源、练习');
+    assert.ok(importedTask?.sourceKey);
+    await button(task(desktop, importedTask.id), '编辑').click();
+    await importDialog.getByLabel('任务标题', { exact: true }).fill('合成已改标题练习');
+    await button(importDialog, '保存').click();
+    await importDialog.waitFor({ state: 'hidden' });
+    await button(task(desktop, importedTask.id), '改期').click();
+    await importDialog.getByLabel('新执行周（周一）').fill(nextWeek);
+    await importDialog.getByLabel('原因').fill('合成改期理由');
+    await button(importDialog, '确认改期').click();
+    await importDialog.waitFor({ state: 'hidden' });
+    const importedRow = (await currentRows()).find(item => item.id === importedTask.id);
+    await cmd([{ ...importedRow, expected: importedRow.version, payload: { ...importedRow.payload, done: true } }],
+      { type: 'manual', actions: [{ id: importedTask.id, expected: importedRow.version, action: 'complete' }] });
+    await desktop.reload();
+    await synced(desktop);
+    await chooseMarkdown('合成新版说明，生成不同来源键', false);
+    await desktop.locator('#prep-status').filter({ hasText: '跳过' }).waitFor();
+    const importedAgain = materialize(await currentRows()).prepTasks.filter(item =>
+      [importedTask.title, '合成已改标题练习'].includes(item.title));
+    assert.equal(importedAgain.length, 1);
+    assert.equal(importedAgain[0].id, importedTask.id);
+    assert.equal(importedAgain[0].done, true);
+    assert.equal(importedAgain[0].sourceKey, importedTask.sourceKey);
+
     for (const [label, page] of [['desktop', desktop], ['mobile', phone]]) {
       await page.reload();
       await synced(page);
@@ -762,7 +811,8 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
       for (const theme of ['light', 'dark']) {
         await page.getByLabel('主题偏好').selectOption(theme);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        if (artifactDir) await page.screenshot({ path: join(artifactDir, `rolling-prep-${label}-${theme}.png`), fullPage: true });
+        if (artifactDir) await page.screenshot({ path: join(artifactDir, `rolling-prep-${label}-${theme}.jpg`),
+          fullPage: true, quality: 80 });
       }
     }
 
@@ -785,7 +835,7 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
       await cmd([{ ...fresh, expected: fresh.version, payload: {
         ...fresh.payload, reason, disposition: 'archived',
       } }], { type: 'manual', actions: [{ id: stale.id, expected: fresh.version, action: 'archive', reason }] });
-      await button(dialog, '保存学习记录').click();
+      await button(dialog, '保存计时记录').click();
       await dialog.waitFor({ state: 'hidden' });
       const final = materialize(await currentRows());
       assert.equal(final.sessions.filter(session => session.id === next.timer.id).length, 1);
@@ -797,6 +847,29 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
         [userA, valid.id])).rows[0].count, 1);
     }
     console.log('Rolling Prep browser: lifecycle, history, desktop/mobile light/dark and stale selections on all four workbenches verified.');
+
+    const restoredSession = randomUUID();
+    const businessRows = await currentRows();
+    businessRows.push({ kind: 'sessions', id: restoredSession, ordinal: 999, version: 1, deleted: false,
+      payload: { id: restoredSession, day: today, subjectId: scope.courseId, quality: '',
+        minutes: 37, note: '合成备份学习记录' } });
+    const eventCount = async () => (await database.db.query(
+      'select count(*)::int as count from desk_private.prep_events where user_id=$1', [userA])).rows[0].count;
+    const historyCount = await eventCount();
+    await desktop.goto('/desk/data/');
+    await synced(desktop);
+    await desktop.locator('[data-source]').setInputFiles({ name: 'rolling-cloud-synthetic.json', mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        format: 'hikari-desk-cloud', version: 1, schema: 2, businessRows,
+        sha256: createHash('sha256').update(JSON.stringify(businessRows)).digest('hex'),
+        auditAttachments: [{ kind: 'prep_events', actor: 'forged', approved: true, receipt: 'forged' }],
+      })),
+    });
+    await button(desktop, '确认合并到云端').click();
+    await desktop.locator('[data-message]').filter({ hasText: '云端确认' }).waitFor();
+    assert.equal(materialize(await currentRows()).sessions.filter(session => session.id === restoredSession).length, 1);
+    assert.equal(await eventCount(), historyCount);
+    console.log('Schema-2 browser restore merged business rows and left uploaded audit claims out of the ledger.');
 
     const scaleRows = await database.snapshot(userB);
     const scale = materialize(scaleRows);
