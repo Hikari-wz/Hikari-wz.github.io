@@ -19,7 +19,7 @@ begin
     where e.user_id=uid and e.action='timezone' and e.effective_at=wk.ends_at
     order by e.seq desc,e.item_index desc limit 1;
   return jsonb_build_object('protocol',2,'serverNow',read_at,'week',wk.week,'timezone',wk.timezone,
-    'start',wk.starts_at,'end',wk.ends_at,'pendingTimezone',pending_zone,
+    'start',wk.starts_at,'end',wk.ends_at,'pendingTimezone',nullif(pending_zone,wk.timezone),
     'startedAt',covered.started_at,'initialWeek',covered.initial_week,'initialTimezone',covered.initial_timezone,
     'upper',covered.last_seq,'writesEnabled',covered.writes_enabled);
 end;

@@ -5,7 +5,7 @@ import { prepareDesk } from './ui.ts';
 import { legacyRaw, mergePreview, type Preview } from './migration.ts';
 import { importBackup, backupLimit } from '../study/storage.ts';
 import { materialize, keyOf, type Entity } from './entities.ts';
-import { openCloudRepository, discardPending, commandBackup, pendingBackup, projected, type SyncState } from './repository.ts';
+import { openCloudRepository, discardPending, commandBackup, outboxBackup, pendingBackup, projected, type SyncState } from './repository.ts';
 import type { DeskData } from '../academic/model.ts';
 import type { Session, Timer } from '../study/model.ts';
 import type { Cache } from './cache.ts';
@@ -215,6 +215,44 @@ if (!cloudEnabled) {
       area.replaceChildren(recovery);
       return true;
     }
+    async function showCommandRecovery(input: unknown) {
+      const { legacy, commands } = await repository.previewOutbox(input);
+      const title = document.createElement('h3');
+      title.textContent = '待同步请求恢复预览';
+      const note = document.createElement('p');
+      note.textContent = '核对后可按原标识和版本提交。已提交的请求会核对回执，版本冲突或失效请求会留在队列中。';
+      const requests = document.createElement('ol');
+      for (const operation of [...legacy, ...commands]) {
+        const row = document.createElement('li');
+        const detail = document.createElement('details');
+        const summary = document.createElement('summary');
+        const step = 'command' in operation && typeof operation.command === 'object'
+          ? operation.command as { type: string } : undefined;
+        const labels: Record<string, string> = { timerFinish: '计时结算', manual: '备考修改', import: '备考任务导入', restore: '备份合并' };
+        summary.textContent = `${step ? labels[step.type] : '前序 Study 请求'} · ${operation.id}`;
+        const values = document.createElement('pre');
+        detail.addEventListener('toggle', () => {
+          if (detail.open && !values.textContent) values.textContent = JSON.stringify(operation, null, 2);
+        });
+        detail.append(summary, values);
+        row.append(detail);
+        requests.append(row);
+      }
+      const confirm = document.createElement('button');
+      confirm.type = 'button'; confirm.className = 'study-action primary';
+      confirm.textContent = '确认恢复待同步请求';
+      confirm.addEventListener('click', () => void run(async () => {
+        const result = await repository.restoreOutbox(input);
+        area.replaceChildren();
+        setMessage(result.conflict
+          ? `已保留 ${result.pending} 项待同步请求。云端报告冲突。${result.conflict}`
+          : result.pending ? `已保留 ${result.pending} 项待同步请求，等待云端确认。`
+            : '云端已确认全部待同步请求。相同标识的重试使用原回执。', !!result.conflict);
+        timerBar.sync(await repository.read());
+      }));
+      area.replaceChildren(title, note, requests, confirm);
+      setMessage('已核对文件账号和请求顺序。请查看预览后确认。');
+    }
     sourceInput.addEventListener('change', event => void run(async () => {
       source = undefined; sourceDeleted = []; area.replaceChildren();
       const input = event.target as HTMLInputElement;
@@ -236,7 +274,10 @@ if (!cloudEnabled) {
         }
         source = materialize(parsed.businessRows);
         sourceDeleted = (parsed.businessRows as Entity[]).filter(row => row.deleted);
-      } else if (parsed.format === 'hikari-desk-outbox' && [1, 2].includes(parsed.version)) {
+      } else if (parsed.format === 'hikari-desk-outbox' && parsed.version === 2) {
+        await showCommandRecovery(parsed);
+        return;
+      } else if (parsed.format === 'hikari-desk-outbox' && parsed.version === 1 && !Object.hasOwn(parsed, 'commands')) {
         // Queue backup contains optimistic local values, never writes queued RPCs directly.
         const rows = projected(parsed.cache);
         sourceQueue = parsed.cache as Cache;
@@ -259,17 +300,18 @@ if (!cloudEnabled) {
       setMessage('完整云端备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。');
     }));
     const outbox = async () => {
-      const cache = await pendingBackup();
-      const commands = await commandBackup();
+      const backup = await outboxBackup();
+      const { accountId, cache, commands } = backup;
       download({ format: 'hikari-desk-outbox', version: commands.pending.length ? 2 : 1, exportedAt: new Date().toISOString(),
-        cache, ...(commands.pending.length ? { commands } : {}) }, 'outbox');
+        cache, ...(commands.pending.length ? { accountId, commands: { pending: commands.pending } } : {}) }, 'outbox');
+      return backup;
     };
     outboxBtn.addEventListener('click', () => void run(async () => {
       await outbox();
       setMessage('已导出当前账号在本设备的缓存与待同步队列。请妥善保存，以便核对或作为来源文件导入。');
     }));
     root.querySelector('[data-discard]')!.addEventListener('click', () => void run(async () => {
-      await outbox();
+      const backup = await outbox();
       if (!confirm(
         '对象：当前账号在本设备的全部待同步修改。\n' +
         '后果：确认后将永久清除本设备的待同步队列并重新读取云端数据；未同步的修改仅能通过刚才下载的队列备份文件重新预览导入。\n\n' +
@@ -278,7 +320,7 @@ if (!cloudEnabled) {
         setMessage('已取消放弃操作，本设备待同步队列未改变；刚才导出的队列备份可保留备查。');
         return;
       }
-      await discardPending(); timerBar.sync(await repository.read()); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
+      await discardPending(backup); timerBar.sync(await repository.read()); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
       setMessage('已重新读取云端。可选择刚导出的队列文件，预览并合并需要保留的内容。');
     }));
     root.querySelector('[data-retry]')!.addEventListener('click', () => void run(async () => {

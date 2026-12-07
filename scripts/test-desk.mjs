@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { academic, sundayFixture, mondayAt, record, result } from './fixtures/academic.mjs';
+import { rollingAcademicFixture } from './fixtures/rolling-academic.mjs';
+import { propose, recordDecision } from '../src/features/academic/review.ts';
 import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
 import { flatten, diff, materialize, equal } from '../src/features/desk/entities.ts';
 import { mergePreview, totals } from '../src/features/desk/migration.ts';
@@ -404,7 +406,11 @@ test('Rolling Prep fences v1 after activation, preserves prior receipts, and pro
     await assert.rejects(fixture.as(userA, 'select desk_private.set_rolling_prep_writes($1,false)', [userA]), {code:'42501'});
     await fixture.db.query('select desk_private.set_rolling_prep_writes($1,false)', [userA]);
     assert.deepEqual(await v2(operationId,[change],command),receipt);
-    await assert.rejects(v2(randomUUID(),[change],command),{code:'55000'});
+    await assert.rejects(v2(randomUUID(),[change],command),{code:'40001'});
+    const done = (await fixture.snapshot(userA)).find(row => row.id === task.id);
+    await assert.rejects(v2(randomUUID(),[{ ...done, expected: done.version, payload:{ ...done.payload, done:false } }],
+      { type:'manual', actions:[{ id:done.id, expected:done.version, action:'reopen' }] }),
+    {code:'55000', detail:'ROLLING_PREP_WRITES_PAUSED'});
     assert.equal((await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status.writesEnabled,false);
     assert.equal((await fixture.as(userB, 'select public.desk_prep_status() as status')).rows[0].status.protocol,1);
     await assert.rejects(fixture.as(userA, 'select * from desk_private.prep_events'),{code:'42501'});
@@ -433,4 +439,90 @@ test('Rolling Prep backup preview protects cloud dispositions, original weeks, c
   assert.equal(restored.id, oldBackup.prepTasks[0].id);
   assert.equal(restored.done, true);
   assert.equal(restored.originalWeek, undefined);
+});
+
+test('v2 T12 saves the timer and persists an immediate Academic invalidation with no extra client writes', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data, term, acceptedAt, session } = rollingAcademicFixture();
+    await fixture.commit(userA, randomUUID(), diff([], data));
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+      [userA, new Date(acceptedAt).toISOString()]);
+    const before = await fixture.snapshot(userA);
+    const next = materialize(before);
+    next.timer = null;
+    next.sessions.push(session);
+    const changes = diff(before, next);
+    const command = { type: 'timerFinish', selections: [] };
+    const submit = (id, rows = changes) => fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3) as receipt',
+      [id, JSON.stringify(rows), JSON.stringify(command)]);
+    const adjustment = before.find(row => row.kind === 'adjustments');
+    await assert.rejects(submit(randomUUID(), [...changes, {
+      ...adjustment, payload: { ...adjustment.payload, proposal: {} }, expected: adjustment.version,
+    }]), { code: '22023' });
+    assert.deepEqual(await fixture.snapshot(userA), before);
+
+    const id = randomUUID();
+    const first = await submit(id);
+    const after = await fixture.snapshot(userA);
+    const stored = after.find(row => row.kind === 'adjustments').payload;
+    assert.equal(stored.state, 'invalid');
+    assert.equal(stored.endedAt, acceptedAt);
+    assert.deepEqual(stored.proposal, adjustment.payload.proposal);
+    const second = await submit(id);
+    assert.deepEqual(second.rows, first.rows);
+    assert.deepEqual(await fixture.snapshot(userA), after);
+    assert.equal(after.filter(row => row.kind === 'sessions' && row.id === session.id).length, 1);
+
+    const otherDevice = materialize(await fixture.snapshot(userA));
+    const proposal = propose(otherDevice, term, acceptedAt + 60_000, true);
+    recordDecision(otherDevice, proposal, acceptedAt + 60_000);
+    await fixture.commit(userA, randomUUID(), diff(after, otherDevice));
+    assert.deepEqual(materialize(await fixture.snapshot(userA)).academic.adjustments.map(item => item.state), ['invalid','pending']);
+  } finally { await fixture.db.close(); }
+});
+
+test('Rolling Prep restore preview rejects new merge links to missing, archived or wrong-course tasks', () => {
+  const cloud = prepFixture().data;
+  const target = cloud.prepTasks[0];
+  const merged = { ...target, id: 'joined-task', disposition: 'merged', reason: 'synthetic merge' };
+  for (const [id, overrides] of [
+    ['missing', {}],
+    [target.id, { courseId: 'school-1' }],
+    [target.id, { disposition: 'archived', reason: 'already archived' }],
+  ]) {
+    const current = structuredClone(cloud);
+    if (id === target.id && overrides.disposition) Object.assign(current.prepTasks[0], overrides);
+    const source = structuredClone(current);
+    source.prepTasks = [{ ...merged, ...(!overrides.disposition ? overrides : {}), mergedInto: id }];
+    const result = mergePreview(current, source, new Set(), {}, [], true);
+    assert.equal(result.added, 0);
+    assert.equal(result.conflicts[0].key, 'prepTasks/joined-task');
+    assert.equal(result.conflicts[0].keepCloudOnly, true);
+    assert.deepEqual(mergePreview(current, source, new Set(), { 'prepTasks/joined-task': 'cloud' }, [], true).data, current);
+  }
+});
+
+test('cancelling a pending timezone switch and server import fingerprints follow the v2 contract', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data } = prepFixture();
+    const firstZone = data.settings.timezone;
+    await fixture.commit(userA, randomUUID(), diff([], data));
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    const changeZone = async timezone => {
+      const rows = await fixture.snapshot(userA);
+      const next = materialize(rows);
+      next.settings.timezone = timezone;
+      await fixture.commit(userA, randomUUID(), diff(rows, next));
+      return (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
+    };
+    assert.equal((await changeZone('America/New_York')).pendingTimezone, 'America/New_York');
+    assert.equal((await changeZone(firstZone)).pendingTimezone, null);
+    const { keys } = (await fixture.as(userA, 'select public.desk_prep_fingerprints($1) as keys',
+      [JSON.stringify(['C', 'C++', ' Ｃ＋＋ '])])).rows[0];
+    assert.notEqual(keys[0], keys[1]);
+    assert.equal(keys[1], keys[2]);
+  } finally { await fixture.db.close(); }
 });

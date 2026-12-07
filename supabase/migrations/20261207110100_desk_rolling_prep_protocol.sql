@@ -31,7 +31,7 @@ $$;
 create function desk_private.prep_fingerprint(p_title text) returns text
 language sql immutable strict set search_path = '' as $$
   select encode(sha256(convert_to(
-    regexp_replace(lower(normalize(p_title,NFKC)),'[[:space:][:punct:]]','','g'),'UTF8')),'hex');
+    regexp_replace(lower(normalize(p_title,NFKC)),'(?![+#])[[:space:][:punct:]]','','g'),'UTF8')),'hex');
 $$;
 
 create function desk_private.prep_day_start(p_day date, p_timezone text) returns timestamptz

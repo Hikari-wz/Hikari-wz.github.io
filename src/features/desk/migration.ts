@@ -139,6 +139,23 @@ export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<str
     if (old) { target.delete(key); removed++; }
     tombstones.push({ ...row, payload: null, deleted: true });
   }
+  if (rolling) {
+    const cloudIds = new Set((cloud.prepTasks ?? []).map(task => task.id));
+    for (const [key, row] of target) {
+      if (row.kind !== 'prepTasks' || cloudIds.has(row.id)) continue;
+      const task = row.payload as PrepTask;
+      if (prepDisposition(task) !== 'merged') continue;
+      const destination = target.get('prepTasks/' + task.mergedInto)?.payload as PrepTask | undefined;
+      if (destination && prepDisposition(destination) === 'active' &&
+          task.termId === destination.termId && task.courseId === destination.courseId) continue;
+      target.delete(key);
+      added--;
+      if (choices[key] !== 'cloud') conflicts.push({
+        key, cloud: null, source: task, reason: '合并来源缺少同课程、同学期的有效目标，请跳过此来源任务。',
+        keepCloudOnly: true,
+      });
+    }
+  }
   let data = cloud;
   try { data = materialize([...target.values()]); }
   catch (error) { conflicts.push({ key: '@references', cloud: null, source: null, reason: '合并后关联无效，请调整冲突选择：' + (error instanceof Error ? error.message : '') }); }

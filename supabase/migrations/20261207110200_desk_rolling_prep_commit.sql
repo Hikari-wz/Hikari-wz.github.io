@@ -18,6 +18,36 @@ begin
 end;
 $$;
 
+-- Match Academic weeklyRecords for a newly inserted session. Only a currently
+-- pending proposal whose frozen evidence window includes this school session
+-- can be invalidated here. The caller never supplies adjustment changes.
+create function desk_private.timer_academic_changes(
+  p_uid uuid,p_session jsonb,p_zone text,p_accepted timestamptz
+) returns jsonb
+language sql set search_path = '' as $$
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'kind','adjustments','id',a.id,'ordinal',a.ordinal,'expected',a.version,'deleted',false,
+    'payload',a.payload || jsonb_build_object('state','invalid','endedAt',time.accepted_ms,
+      'reason','确认所依据的配置、课次或成果已变化，请重新确认。')
+  ) order by a.id),'[]'::jsonb)
+  from public.desk_entities a
+  cross join lateral (select floor(extract(epoch from p_accepted)*1000)::bigint as accepted_ms) time
+  where a.user_id=p_uid and a.kind='adjustments' and not a.deleted and a.payload->>'state'='pending'
+    and a.payload#>>'{proposal,inputWeek}'=to_char(date_trunc('week',(p_session->>'day')::date::timestamp),'YYYY-MM-DD')
+    and case when jsonb_typeof(a.payload#>'{proposal,asOf}')='number' then
+      case when (a.payload#>>'{proposal,asOf}')::numeric between 0 and 253370764800000 then
+        (p_session->>'day')::date <=
+          (to_timestamp((a.payload#>>'{proposal,asOf}')::double precision/1000) at time zone p_zone)::date
+      else false end
+      else false end
+    and case when jsonb_typeof(a.payload#>'{proposal,effectiveAt}')='number'
+      then time.accepted_ms < (a.payload#>>'{proposal,effectiveAt}')::numeric
+      else false end
+    and exists(select 1 from public.desk_entities s where s.user_id=p_uid and s.kind='subjects'
+      and not s.deleted and s.id=p_session->>'subjectId' and s.payload->>'track'='school');
+$$;
+revoke all on function desk_private.timer_academic_changes(uuid,jsonb,text,timestamptz) from public,anon,authenticated;
+
 create function desk_private.desk_commit_v2(operation_id uuid,changes jsonb,command jsonb) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -112,9 +142,6 @@ begin
   ) or exists(select 1 from jsonb_array_elements(changes) c group by c->>'kind',c->>'id' having count(*)>1) then
     raise exception 'Invalid v2 change' using errcode='22023';
   end if;
-  if not covered.writes_enabled and exists(
-    select 1 from jsonb_array_elements(changes) c where c->>'kind'='prepTasks'
-  ) then raise exception '备考写入已暂停。待同步操作会保留，恢复后可按原请求重试。' using errcode='55000'; end if;
   if exists(select 1 from jsonb_array_elements(changes) c
     where op_type in ('manual','import') and c->>'kind' <> 'prepTasks')
   then raise exception 'Prep command cannot change other business rows' using errcode='22023';
@@ -166,6 +193,7 @@ begin
     exception when datetime_field_overflow or invalid_datetime_format then
       raise exception 'Invalid timer day' using errcode='22023';
     end;
+    raw_changes := raw_changes || desk_private.timer_academic_changes(uid,item,old_zone,accepted);
     for selected in select value from jsonb_array_elements(selections) loop
       select * into before_row from public.desk_entities e
         where e.user_id=uid and e.kind='prepTasks' and e.id=selected->>'id';
@@ -364,6 +392,12 @@ begin
     normalized := normalized || jsonb_build_array(item || jsonb_build_object('payload',next_task));
   end loop;
 
+  -- Detect stale versions and invalid commands even during a write pause.
+  -- This marker is only returned for a request that reached the mutation gate.
+  if not covered.writes_enabled and exists(
+    select 1 from jsonb_array_elements(changes) c where c->>'kind'='prepTasks'
+  ) then raise exception '备考写入已暂停。待同步操作会保留，恢复后可按原请求重试。'
+    using errcode='55000',detail='ROLLING_PREP_WRITES_PAUSED'; end if;
   perform desk_private.desk_commit_core(operation_id,normalized);
 
   -- Sources must point directly to an active task in the same group. New links

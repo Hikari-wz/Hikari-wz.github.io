@@ -13,6 +13,7 @@ import {
   type DeskData,
   type PrepTask,
 } from './model.ts';
+import { prepHistoryCache } from './history-cache.ts';
 import { backlogTasks, historyForWeek, initialPlanningWeek, organizedPositions, planningWeekAt, type PrepHistoryEvent } from './rolling.ts';
 
 type CloudRepository = Awaited<ReturnType<typeof openCloudRepository>>;
@@ -295,23 +296,19 @@ type HistoryRow = Omit<PrepHistoryEvent, 'acceptedAt'> & {
   acceptedAt: string; action: string; reason: string | null;
   effectiveAt: string | null; nextTimezone: string | null; initialTitleFingerprint: string | null;
 };
+const historyCache = prepHistoryCache<HistoryRow>();
 async function historyRows(scope: { termId: string; courseId: string }, plan: NonNullable<typeof planning>) {
-  const events: HistoryRow[] = [];
-  let seq = 0;
-  let index = 0;
-  while (!blocked) {
+  const key = JSON.stringify([sessionOwner, plan.startedAt, scope.termId, scope.courseId]);
+  return historyCache.read(key, plan.upper, async cursor => {
+    if (blocked) throw new Error('登录状态已改变。');
     const { data: page, error } = await client().rpc('desk_prep_history', {
-      term_id: scope.termId, course_id: scope.courseId, upper_seq: plan.upper, after_seq: seq, after_item: index,
+      term_id: scope.termId, course_id: scope.courseId, upper_seq: plan.upper,
+      after_seq: cursor.seq, after_item: cursor.itemIndex,
     });
     if (error) throw error;
-    events.push(...page.events as HistoryRow[]);
-    if (!page.hasMore) return events;
-    const last = events.at(-1);
-    if (!last || (last.seq === seq && last.itemIndex === index)) throw new Error('历史分页游标异常。');
-    seq = last.seq;
-    index = last.itemIndex;
-  }
-  throw new Error('登录状态已改变。');
+    if (blocked) throw new Error('登录状态已改变。');
+    return page;
+  });
 }
 
 async function renderHistory(host: HTMLElement, scope: { termId: string; courseId: string }, week: string,
@@ -1169,10 +1166,11 @@ async function analyzeImport(
     const week = task.week <= 10_000 ? shiftDay(weekOne, (task.week - 1) * 7) : '';
     const missingId = task.generated;
     const sameId = byId.get(id);
-    const scope = week + '\u0000' + normalizedTitle(task.title);
     const fingerprint = fingerprints.get(task.title);
+    const scope = week + '\u0000' + (planning ? fingerprint : normalizedTitle(task.title));
     const sameTitle = missingId && (existing.some(item => item.week === week &&
-      (fingerprint ? fingerprints.get(item.title) === fingerprint : sameCurrentImportTitle(item, termId, courseId, week, task.title))) ||
+      (planning ? fingerprint !== undefined && fingerprints.get(item.title) === fingerprint
+        : sameCurrentImportTitle(item, termId, courseId, week, task.title))) ||
       (fingerprint && original.has(week + '\0' + fingerprint)));
     let state: ImportAnalysis['state'] = missingId && hasHistory ? 'select' : 'add';
     let reason = missingId
@@ -1346,11 +1344,16 @@ async function openImportPreview(text: string, sourceFile: File) {
       let skipped = 0;
       let notesAttached = false;
       const latestPlan = planning ? await repository!.prepStatus() : undefined;
+      const rollingImport = latestPlan?.protocol === 2;
       const original = latestPlan?.protocol === 2
         ? originalImportKeys(await historyRows({ termId: targetTermId, courseId: targetCourseId }, latestPlan))
         : new Set<string>();
-      const fingerprints = latestPlan?.protocol === 2
-        ? await importFingerprints(selectedRows.filter(row => row.missingId).map(row => row.task.title))
+      const fingerprints = rollingImport
+        ? await importFingerprints([
+          ...selectedRows.filter(row => row.missingId).map(row => row.task.title),
+          ...tasksOf(await repository!.read()).filter(task => task.termId === targetTermId &&
+            task.courseId === targetCourseId).map(task => task.title),
+        ])
         : new Map<string, string>();
       const known = new Set<string>();
       for (const row of selectedRows) {
@@ -1364,8 +1367,11 @@ async function openImportPreview(text: string, sourceFile: File) {
             skipped += 1;
             continue;
           }
-          if (row.missingId && (known.has(row.id) || list.some(task =>
-            sameCurrentImportTitle(task, targetTermId, targetCourseId, row.week, row.task.title)))) {
+          const fingerprint = fingerprints.get(row.task.title);
+          if (row.missingId && (known.has(row.id) || list.some(task => rollingImport
+            ? task.termId === targetTermId && task.courseId === targetCourseId && task.week === row.week &&
+              fingerprint !== undefined && fingerprints.get(task.title) === fingerprint
+            : sameCurrentImportTitle(task, targetTermId, targetCourseId, row.week, row.task.title)))) {
             skipped += 1;
             continue;
           }
@@ -1492,6 +1498,7 @@ async function refresh() {
 function protectAuth() {
   if (blocked) return;
   blocked = true;
+  historyCache.clear();
   planning = undefined;
   pendingRefresh = false;
   refreshGeneration += 1;

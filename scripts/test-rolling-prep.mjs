@@ -70,3 +70,33 @@ test('manual organization skips completed positions and ignores terminal positio
     task('merged', { position: 2, disposition: 'merged' }),
   ]), [{ id: 'a', position: 0 }, { id: 'b', position: 2 }]);
 });
+
+test('v2 outbox preview checks account and semantics and only extends a matching ordered queue', async () => {
+  const { outboxRequests, restoreSequence, timerIndependentOf } = await import('../src/features/desk/outbox.ts');
+  const { randomUUID } = await import('node:crypto');
+  const user = randomUUID();
+  const task = { kind: 'prepTasks', id: 'task-1', payload: { id: 'task-1' }, expected: 4, deleted: false, ordinal: 0 };
+  const prep = { id: randomUUID(), changes: [task], command: { type: 'manual', actions: [{ id: task.id, expected: 4, action: 'edit' }] } };
+  const timer = { id: randomUUID(), changes: [
+    { ...task, kind: 'timer', id: 'current', payload: null },
+    { ...task, kind: 'sessions', id: 'session-1', expected: null, payload: { id: 'session-1' } },
+  ], command: { type: 'timerFinish', selections: [{ id: 'task-2', expected: 4 }] } };
+  const file = { format: 'hikari-desk-outbox', version: 2, accountId: user,
+    cache: { pending: [] }, commands: { pending: [prep, timer] } };
+  assert.deepEqual(outboxRequests(file, user).commands, [prep, timer]);
+  assert.throws(() => outboxRequests(file, randomUUID()), /其他账号/);
+  assert.throws(() => outboxRequests({ ...file, accountId: undefined }, user), /未标记账号/);
+  assert.throws(() => outboxRequests({ ...file, commands: { pending: [prep, prep] } }, user), /重复/);
+  assert.throws(() => outboxRequests({ ...file, commands: { pending: [{ ...prep,
+    command: { type: 'manual', actions: [{ id: task.id, expected: 3, action: 'edit' }] },
+  }] } }, user), /无法安全恢复/);
+  assert.deepEqual(restoreSequence([prep], [prep, timer]), [prep, timer]);
+  assert.deepEqual(restoreSequence([prep, timer], [prep]), [prep, timer]);
+  assert.throws(() => restoreSequence([timer], [prep, timer]), /顺序/);
+  assert.equal(timerIndependentOf([prep], timer), true);
+  timer.command.selections[0].id = task.id;
+  assert.equal(timerIndependentOf([prep], timer), false);
+  timer.command.selections[0].id = 'task-2';
+  prep.command.actions[0].members = { 'task-2': 8 };
+  assert.equal(timerIndependentOf([prep], timer), false);
+});

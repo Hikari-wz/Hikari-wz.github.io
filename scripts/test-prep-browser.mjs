@@ -85,6 +85,9 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     await link(phone, '大学生心理健康').waitFor();
     assert.equal(new URL(phone.url()).pathname, route);
     await login(tablet, 'a@example.test', route);
+    await desktop.route('**/rest/v1/rpc/desk_prep_status', request => request.fulfill({
+      status: 404, json: { code: 'PGRST202', message: 'synthetic pre-v2 database' },
+    }));
     await login(desktop, 'b@example.test', route);
 
     await link(phone, '高等数学').click();
@@ -803,6 +806,17 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
     assert.equal(importedAgain[0].done, true);
     assert.equal(importedAgain[0].sourceKey, importedTask.sourceKey);
 
+    await desktop.locator('[data-import-file]').setInputFiles({
+      name: 'rolling-titles.md', mimeType: 'text/markdown',
+      buffer: markdownPlan('高等数学', '合成 C 练习', '合成 C++ 练习'),
+    });
+    await importDialog.locator('[data-import-item]').nth(1).waitFor();
+    for (const option of await importDialog.locator('[data-import-item]').all()) await option.check();
+    await button(importDialog, '确认导入').click();
+    await importDialog.waitFor({ state: 'hidden' });
+    const titles = materialize(await currentRows()).prepTasks.map(item => item.title);
+    assert.ok(titles.includes('合成 C 练习') && titles.includes('合成 C++ 练习'));
+
     for (const [label, page] of [['desktop', desktop], ['mobile', phone]]) {
       await page.reload();
       await synced(page);
@@ -847,6 +861,128 @@ export async function testRollingPrepBrowser({ browser, devices, base, login, da
         [userA, valid.id])).rows[0].count, 1);
     }
     console.log('Rolling Prep browser: lifecycle, history, desktop/mobile light/dark and stale selections on all four workbenches verified.');
+
+    // Preserve a real pending Prep edit, then prove that only independent Study
+    // writes can pass it after the server has explicitly reported the pause.
+    await desktop.goto(detail);
+    await synced(desktop);
+    const rpcV2 = '**/rest/v1/rpc/desk_commit_v2';
+    await desktop.route(rpcV2, route => route.fulfill({ status: 503, json: { message: 'synthetic offline' } }));
+    await button(task(desktop, mergeTarget.id), '编辑').click();
+    const edit = desktop.locator('dialog[open]');
+    await edit.getByLabel('任务标题', { exact: true }).fill('合成待同步编辑');
+    await button(edit, '保存').click();
+    await edit.waitFor({ state: 'hidden' });
+    await desktop.locator('#prep-status').filter({ hasText: '待同步' }).waitFor();
+    const pendingCommands = () => desktop.evaluate(userId => new Promise((resolve, reject) => {
+      const request = indexedDB.open('hikari-desk-commands-v2', 1);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const read = request.result.transaction('accounts').objectStore('accounts').get(userId);
+        read.onerror = () => { request.result.close(); reject(read.error); };
+        read.onsuccess = () => { request.result.close(); resolve(read.result?.pending ?? []); };
+      };
+    }), userA);
+    const [held] = await pendingCommands();
+    assert.equal(held.command.type, 'manual');
+    await desktop.unroute(rpcV2);
+    await database.db.query('select desk_private.set_rolling_prep_writes($1,false)', [userA]);
+
+    await desktop.goto('/desk/study/');
+    const studyNav = desktop.getByRole('navigation', { name: '学习工作台导航' });
+    await button(studyNav, '概览').click();
+    await button(desktop, '快速补录').click();
+    const quick = desktop.locator('form[data-form=session]');
+    await quick.getByLabel('科目或项目').selectOption('school-0');
+    await quick.getByLabel('实际时长').fill('19');
+    await button(quick, '保存学习记录').click();
+    await desktop.locator('#study-status').filter({ hasText: '学习记录已保存' }).waitFor();
+    await button(studyNav, '计划').click();
+    const budget = desktop.locator('form[data-form=plan]');
+    await budget.locator('[name=d0]').fill('129');
+    await button(desktop, '保存周计划').click();
+    await desktop.locator('#study-status').filter({ hasText: '快照已保存' }).waitFor();
+    assert.deepEqual(await pendingCommands(), [held]);
+
+    const beforePausedTimer = await currentRows();
+    const timerDraft = materialize(beforePausedTimer);
+    const pausedTimer = { id: randomUUID(), subjectId: scope.courseId, day: today,
+      startedAt: Date.now() - 180_000, elapsedMs: 180_000, runningSince: null };
+    timerDraft.timer = pausedTimer;
+    await database.commit(userA, randomUUID(), diff(beforePausedTimer, timerDraft));
+    await desktop.goto('/desk/data/');
+    await desktop.locator('[data-timer-finish]:visible').first().click();
+    const pausedDialog = desktop.locator('dialog[open]');
+    const dependent = pausedDialog.getByRole('checkbox', { name: mergeTarget.title });
+    await dependent.check();
+    await button(pausedDialog, '保存计时记录').click();
+    await pausedDialog.getByRole('alert').filter({ hasText: '依赖尚未同步' }).waitFor();
+    assert.deepEqual(await pendingCommands(), [held]);
+    assert.equal(materialize(await currentRows()).timer.id, pausedTimer.id);
+    await dependent.uncheck();
+    let settledOnce = false;
+    await desktop.route(rpcV2, async route => {
+      const request = route.request().postDataJSON();
+      if (request.command.type !== 'timerFinish') return route.continue();
+      if (settledOnce) return route.fulfill({ status: 503, json: { message: 'synthetic dropped reply' } });
+      const response = await route.fetch();
+      assert.ok(response.ok());
+      settledOnce = true;
+      return route.abort();
+    });
+    await button(pausedDialog, '保存计时记录').click();
+    await pausedDialog.waitFor({ state: 'hidden' });
+    const [original, settlement] = await pendingCommands();
+    assert.deepEqual(original, held);
+    assert.equal(settlement.command.type, 'timerFinish');
+    assert.equal(materialize(await currentRows()).sessions.filter(row => row.id === pausedTimer.id).length, 1);
+    const download = desktop.waitForEvent('download');
+    await desktop.locator('[data-outbox]').click();
+    const downloadedOutbox = await download;
+    const downloadedPath = await downloadedOutbox.path();
+    const envelope = JSON.parse(await readFile(downloadedPath, 'utf8'));
+    assert.equal(envelope.accountId, userA);
+    assert.deepEqual(envelope.commands.pending, [held, settlement]);
+    const openDiscard = desktop.locator('[data-discard]').locator('xpath=ancestor::details[1]').locator('summary');
+    await openDiscard.click();
+    await desktop.locator('[data-discard]').click();
+    await synced(desktop);
+    assert.deepEqual(await pendingCommands(), []);
+    await desktop.unroute(rpcV2);
+
+    const input = desktop.locator('input[data-source]');
+    const selectOutbox = file => input.setInputFiles({ name: 'rolling-outbox.json',
+      mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)) });
+    await selectOutbox({ ...envelope, accountId: userB });
+    await desktop.locator('[data-message]').filter({ hasText: '属于其他账号' }).waitFor();
+    await input.setInputFiles(downloadedPath);
+    await desktop.getByRole('heading', { name: '待同步请求恢复预览' }).waitFor();
+    assert.deepEqual(await pendingCommands(), []);
+    await button(desktop, '确认恢复待同步请求').click();
+    await desktop.locator('[data-message]').filter({ hasText: '已保留 1 项待同步请求' }).waitFor();
+    assert.deepEqual(await pendingCommands(), [held]);
+    assert.equal(materialize(await currentRows()).sessions.filter(row => row.id === pausedTimer.id).length, 1);
+    await database.db.query('select desk_private.set_rolling_prep_writes($1,true)', [userA]);
+    await desktop.locator('[data-retry]').click();
+    await desktop.locator('[data-message]').filter({ hasText: '已完成云端核对与同步重试' }).waitFor();
+    await synced(desktop);
+    assert.deepEqual(await pendingCommands(), []);
+    const applied = (await currentRows()).find(row => row.id === mergeTarget.id);
+    assert.equal(applied.payload.title, '合成待同步编辑');
+    assert.equal(applied.version, held.changes[0].expected + 1);
+
+    await input.setInputFiles(downloadedPath);
+    await button(desktop, '确认恢复待同步请求').click();
+    await desktop.locator('[data-message]').filter({ hasText: '云端已确认全部待同步请求' }).waitFor();
+    assert.deepEqual((await currentRows()).find(row => row.id === mergeTarget.id), applied);
+    const conflicting = { ...held, id: randomUUID() };
+    await selectOutbox({ ...envelope, commands: { pending: [conflicting] } });
+    await button(desktop, '确认恢复待同步请求').click();
+    await desktop.locator('[data-message]').filter({ hasText: '云端报告冲突' }).waitFor();
+    assert.deepEqual(await pendingCommands(), [conflicting]);
+    await desktop.locator('[data-discard]').click();
+    await synced(desktop);
+    console.log('Paused queue: Study session and budget succeed, dependent timer is refused, independent settlement commits once. V2 export, discard, preview, receipt replay and CAS conflict preserve original requests.');
 
     const restoredSession = randomUUID();
     const businessRows = await currentRows();

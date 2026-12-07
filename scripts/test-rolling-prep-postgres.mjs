@@ -5,7 +5,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { installDeskSchema, userA, userB } from './fixtures/desk-db.mjs';
 import { academic } from './fixtures/academic.mjs';
-import { diff } from '../src/features/desk/entities.ts';
+import { diff, materialize } from '../src/features/desk/entities.ts';
+import { rollingAcademicFixture } from './fixtures/rolling-academic.mjs';
+import { propose, recordDecision } from '../src/features/academic/review.ts';
+import { prepHistoryCache } from '../src/features/prep/history-cache.ts';
 
 const endpoint = new URL(process.env.ROLLING_PREP_TEST_DATABASE_URL ?? '');
 if (!['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) ||
@@ -43,10 +46,10 @@ try {
     id, position, courseId: 'school-0', termId: 'term-test', week: '2026-12-28',
     done: false, title: id, notes: '',
   }));
-  async function begin(client) {
+  async function begin(client, user = userA) {
     await client.query('begin');
     await client.query('set local role authenticated');
-    await client.query("select set_config('request.jwt.claim.sub',$1,true)", [userA]);
+    await client.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
   }
   async function v2(client, id, changes, actions) {
     return (await client.query('select public.desk_commit_v2($1,$2,$3) as receipt', [
@@ -122,6 +125,40 @@ try {
   assert.deepEqual(await counts(), before);
   console.log('Final graph failure rolled back both tasks, versions, events and receipts.');
 
+  const academicUser = randomUUID();
+  const academicTimer = rollingAcademicFixture();
+  await observer.query('insert into auth.users values($1)', [academicUser]);
+  await begin(a, academicUser);
+  await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], academicTimer.data))]);
+  await a.query('commit');
+  await observer.query('select desk_private.enable_rolling_prep($1)', [academicUser]);
+  await observer.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+    [academicUser, new Date(academicTimer.acceptedAt).toISOString()]);
+  const desktopSnapshot = async connection => (await connection.query('select public.desk_snapshot() as rows')).rows[0].rows;
+  await begin(a, academicUser);
+  const beforeTimer = await desktopSnapshot(a);
+  const afterTimer = materialize(beforeTimer);
+  afterTimer.timer = null;
+  afterTimer.sessions.push(academicTimer.session);
+  const timerId = randomUUID();
+  const payload = [timerId, JSON.stringify(diff(beforeTimer, afterTimer)), '{"type":"timerFinish","selections":[]}'];
+  const firstReceipt = (await a.query('select public.desk_commit_v2($1,$2,$3) as receipt', payload)).rows[0].receipt;
+  await begin(b, academicUser);
+  const retry = b.query('select public.desk_commit_v2($1,$2,$3) as receipt', payload);
+  await waitForB();
+  await a.query('commit');
+  assert.deepEqual((await retry).rows[0].receipt, firstReceipt);
+  const fromSecondDevice = await desktopSnapshot(b);
+  const reconciled = materialize(fromSecondDevice);
+  assert.equal(reconciled.academic.adjustments[0].state, 'invalid');
+  assert.equal(reconciled.sessions.filter(row => row.id === academicTimer.session.id).length, 1);
+  const proposal = propose(reconciled, academicTimer.term, academicTimer.acceptedAt + 60_000, true);
+  recordDecision(reconciled, proposal, academicTimer.acceptedAt + 60_000);
+  await b.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff(fromSecondDevice, reconciled))]);
+  assert.deepEqual(materialize(await desktopSnapshot(b)).academic.adjustments.map(item => item.state), ['invalid','pending']);
+  await b.query('commit');
+  console.log('T12: second physical connection saw persisted invalidation, reconfirmed, and replayed the original timer receipt without a duplicate session.');
+
   const scale = academic().data;
   scale.prepTasks = Array.from({ length: 500 }, (_, position) => ({
     ...left, id: 'size-task-' + position, position, notes: 'x'.repeat(10_000),
@@ -151,6 +188,28 @@ try {
   await observer.query('update desk_private.prep_coverage set last_seq=5001 where user_id=$1', [userB]);
   assert.deepEqual(await scaleBytes(), snapshot);
   console.log('500 tasks with maximum notes, 5,000 added events: unchanged snapshot JSON (%d bytes).', snapshot.length);
+  const history = prepHistoryCache();
+  let pages = 0;
+  const load = upper => history.read('scale-term/course', upper, async cursor => {
+    pages++;
+    return (await a.query('select public.desk_prep_history($1,$2,$3,$4,$5) as page',
+      ['term-test', 'school-0', upper, cursor.seq, cursor.itemIndex])).rows[0].page;
+  });
+  await begin(a, userB);
+  const coldStart = performance.now();
+  const events = await load(5000);
+  const coldMs = performance.now() - coldStart;
+  assert.equal(events.length, 5499);
+  assert.equal(pages, 55);
+  const warmStart = performance.now();
+  assert.deepEqual(await load(5000), events);
+  const warmMs = performance.now() - warmStart;
+  assert.equal(pages, 55);
+  assert.equal((await load(5001)).length, 5500);
+  assert.equal(pages, 56);
+  await a.query('commit');
+  console.log('History 5,499 events cold: 55 calls / %s ms. Warm: 0 calls / %s ms. Increment: 1 call.',
+    coldMs.toFixed(1), warmMs.toFixed(1));
 } finally {
   await Promise.allSettled(clients.map(client => client.end()));
   if (created) await admin.query('drop database ' + name);

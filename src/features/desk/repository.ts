@@ -9,6 +9,7 @@ import { prepDisposition, type PrepTask } from '../prep/model.ts';
 import type { Session, Timer } from '../study/model.ts';
 import { client, owner } from './client.ts';
 import { fileMergeBlocked, fileMergeMessage } from './migration.ts';
+import { onlyPrepCommands, outboxRequests, restoreSequence, studyChangesOnly, timerIndependentOf } from './outbox.ts';
 
 export type SyncState = 'synced' | 'pending' | 'offline' | 'failed' | 'conflict';
 export function syncStatus(state: SyncState, count = 0, detail = '') {
@@ -26,7 +27,7 @@ function snapshot(input: unknown): Entity[] {
   materialize(rows);
   return rows;
 }
-async function synchronize(user: string, cache: Cache) {
+async function synchronize(user: string, cache: Cache, reportSynced = true) {
   if (cache.conflict) { syncStatus('conflict', cache.pending.length, cache.conflict); return; }
   try {
     while (cache.pending.length) {
@@ -51,7 +52,7 @@ async function synchronize(user: string, cache: Cache) {
     cache.rows = snapshot(data);
     cache.initialized = true;
     await cacheWrite(user, cache);
-    syncStatus('synced');
+    if (reportSynced) syncStatus('synced');
   } catch (error) {
     syncStatus(navigator.onLine ? 'failed' : 'offline', cache.pending.length,
       error && typeof error === 'object' && 'message' in error ? String(error.message) : '连接中断，已保存的待同步操作将重试。');
@@ -80,6 +81,8 @@ type CloudRepository = StudyRepository & {
   updateWithOutcome(change: Update, onLocalCommit?: OnLocalCommit, prep?: PrepWrite): Promise<WriteResult>;
   merge(expected: DeskData, approved: DeskData, tombstones: Entity[], rolling?: boolean): Promise<DeskData>;
   prepStatus(): Promise<PrepStatus>;
+  previewOutbox(input: unknown): Promise<ReturnType<typeof outboxRequests>>;
+  restoreOutbox(input: unknown): Promise<{ pending: number; conflict?: string }>;
   prepProtocol(): Promise<1 | 2>;
   taskVersions(tasks: readonly PrepTask[]): Promise<Record<string, number>>;
   recoverTimer(record: Session, timer: Timer, expectedTimer: number, selections: { id: string; expected: number }[]): Promise<WriteResult>;
@@ -101,34 +104,54 @@ async function commandStatus(user: string, queue: CommandQueue): Promise<PrepSta
 
 async function synchronizeCommands(user: string, queue: CommandQueue, cache: Cache, target?: string) {
   let receipt: CommandReceipt | undefined;
-  if (cache.conflict || cache.pending.length) return;
+  let paused = false;
+  if (cache.conflict || cache.pending.length) return { receipt, paused };
   if (queue.conflict) {
     syncStatus('conflict', queue.pending.length, queue.conflict);
-    return;
+    return { receipt, paused };
   }
   try {
     while (queue.pending.length) {
-      const operation = queue.pending[0];
-      const { data, error } = await client().rpc('desk_commit_v2', {
-        operation_id: operation.id, changes: operation.changes, command: operation.command,
-      });
+      const submit = (index: number) => {
+        const operation = queue.pending[index];
+        return client().rpc('desk_commit_v2', {
+          operation_id: operation.id, changes: operation.changes, command: operation.command,
+        });
+      };
+      let index = 0;
+      let { data, error } = await submit(index);
+      if (error?.code === '55000' && error.details === 'ROLLING_PREP_WRITES_PAUSED' &&
+          onlyPrepCommands(queue.pending.slice(0, 1))) {
+        paused = true;
+        index = queue.pending.findIndex(operation => operation.command.type === 'timerFinish');
+        if (index < 1 || !timerIndependentOf(queue.pending.slice(0, index), queue.pending[index])) {
+          syncStatus('failed', queue.pending.length, error.message);
+          return { receipt, paused };
+        }
+        // The earlier commands are Prep-only and independent of this timer.
+        // Leave them in their original order with their original CAS and UUID.
+        ({ data, error } = await submit(index));
+      }
       if (error) {
         if (error.code === '40001' || error.code === '22023' || error.code?.startsWith('23')) {
-          queue.conflict = error.message;
-          await commandsWrite(user, queue);
-          syncStatus('conflict', queue.pending.length, queue.conflict);
-          return;
+          // An attempted bypass must not freeze the earlier queue after resume.
+          if (index === 0) {
+            queue.conflict = error.message;
+            await commandsWrite(user, queue);
+          }
+          syncStatus('conflict', queue.pending.length, error.message);
+          return { receipt, paused };
         }
         throw error;
       }
-      if (operation.id === target) receipt = data as CommandReceipt;
+      if (queue.pending[index].id === target) receipt = data as CommandReceipt;
       // Retain the immutable operation until the confirmed business state is readable.
       const read = await client().rpc('desk_snapshot');
       if (read.error) throw read.error;
       cache.rows = snapshot(read.data);
       cache.initialized = true;
       await cacheWrite(user, cache);
-      const next = { ...queue, pending: queue.pending.slice(1) };
+      const next = { ...queue, pending: queue.pending.filter((_, at) => at !== index) };
       await commandsWrite(user, next);
       Object.assign(queue, next);
     }
@@ -137,7 +160,25 @@ async function synchronizeCommands(user: string, queue: CommandQueue, cache: Cac
     syncStatus(navigator.onLine ? 'failed' : 'offline', queue.pending.length,
       error && typeof error === 'object' && 'message' in error ? String(error.message) : '');
   }
-  return receipt;
+  return { receipt, paused };
+}
+
+function restoredSequences(cache: Cache, queue: CommandQueue, requests: ReturnType<typeof outboxRequests>) {
+  const legacy = restoreSequence(cache.pending, requests.legacy);
+  const commands = restoreSequence(queue.pending, requests.commands);
+  if (legacy.length !== requests.legacy.length ||
+      (queue.pending.length && legacy !== cache.pending)) {
+    throw new Error('本机有其他前序请求，请先核对各队列的原始顺序。');
+  }
+  let rows = cache.rows;
+  for (const operation of legacy) {
+    if (!studyChangesOnly(operation.changes, rows)) {
+      throw new Error(`前序请求 ${operation.id} 会改变备考依赖的时区。已保留该备份，请核对原始队列。`);
+    }
+    rows = apply(rows, operation.changes);
+    materialize(rows);
+  }
+  return { legacy, commands };
 }
 
 function prepCommand(intent: PrepWrite, changes: ReturnType<typeof diff>, rows: Entity[]): DeskCommand {
@@ -183,8 +224,8 @@ export async function openCloudRepository(): Promise<CloudRepository> {
     return exclusive(user, async () => {
       await check();
       const cache = await cacheRead(user);
-      await synchronize(user, cache);
       const queue = await commandsRead(user);
+      await synchronize(user, cache, !queue.pending.length);
       if (queue.pending.length) await synchronizeCommands(user, queue, cache);
       await check();
       const data = materialize(projected(cache));
@@ -195,12 +236,14 @@ export async function openCloudRepository(): Promise<CloudRepository> {
   const mutate = (change: Update, at?: number, tombstones: Entity[] = [], onLocalCommit?: OnLocalCommit, prep?: PrepWrite) => exclusive<WriteResult>(user, async () => {
       await check();
       const cache = await cacheRead(user);
-      await synchronize(user, cache);
       const queue = await commandsRead(user);
-      if (queue.pending.length) await synchronizeCommands(user, queue, cache);
+      await synchronize(user, cache, !queue.pending.length);
+      const paused = queue.pending.length ? (await synchronizeCommands(user, queue, cache)).paused : false;
       await check();
       if (cache.conflict || queue.conflict) throw new Error('待同步操作存在冲突，请先在数据中心处理。');
-      if (queue.pending.length) throw new Error('已有备考操作等待云端确认，请先同步或导出。');
+      if (queue.pending.length && !(paused && onlyPrepCommands(queue.pending))) {
+        throw new Error('已有备考操作等待云端确认，请先同步或导出。');
+      }
       const rows = projected(cache);
       const data = materialize(rows);
       const now = at ?? Date.now();
@@ -225,23 +268,32 @@ export async function openCloudRepository(): Promise<CloudRepository> {
           if (prep.type === 'timerFinish') changes = changes.filter(row => row.kind === 'timer' || row.kind === 'sessions');
           if (!changes.length) return { data: materialize(projected(cache)), outcome: 'confirmed' };
           const command = prepCommand(prep, changes, rows);
-          queue.pending.push({ id: operationId, changes, command });
+          const operation = { id: operationId, changes, command };
+          if (queue.pending.length && !timerIndependentOf(queue.pending, operation)) {
+            throw new Error('此操作依赖尚未同步的备考请求，请先处理该队列。');
+          }
+          queue.pending.push(operation);
           await commandsWrite(user, queue);
           syncStatus('pending', cache.pending.length + queue.pending.length);
-          const receipt = await synchronizeCommands(user, queue, cache, operationId);
+          const { receipt } = await synchronizeCommands(user, queue, cache, operationId);
           await check();
           announce();
-          const outcome = queue.conflict ? 'conflict' : queue.pending.length ? 'pending' : 'confirmed';
+          const pending = queue.pending.some(item => item.id === operationId);
+          const outcome = pending ? queue.conflict ? 'conflict' : 'pending' : 'confirmed';
           return { data: materialize(projected(cache)), outcome, skipped: receipt?.skipped };
         }
       }
       if (operationId) {
+        if (queue.pending.length && (prep || !studyChangesOnly(changes, rows))) {
+          throw new Error('此操作依赖尚未同步的备考请求，请先处理该队列。');
+        }
         cache.pending.push({ id: operationId, changes });
         await cacheWrite(user, cache); // No successful acceptance before IndexedDB commits.
         syncStatus('pending', cache.pending.length);
         announce();
         onLocalCommit?.(data);
-        await synchronize(user, cache);
+        await synchronize(user, cache, !queue.pending.length);
+        if (queue.pending.length) await synchronizeCommands(user, queue, cache);
       }
       await check();
       const pending = operationId ? cache.pending.some(operation => operation.id === operationId) : cache.pending.length > 0;
@@ -284,6 +336,38 @@ export async function openCloudRepository(): Promise<CloudRepository> {
         return row && !row.deleted && equal(row.payload, task) ? [[task.id, row.version]] : [];
       }));
     }),
+    previewOutbox: input => exclusive(user, async () => {
+      await check();
+      const requests = outboxRequests(input, user);
+      restoredSequences(await cacheRead(user), await commandsRead(user), requests);
+      return requests;
+    }),
+    restoreOutbox: input => exclusive(user, async () => {
+      await check();
+      const requests = outboxRequests(input, user);
+      const cache = await cacheRead(user);
+      const queue = await commandsRead(user);
+      const { legacy, commands } = restoredSequences(cache, queue, requests);
+      if ((await commandStatus(user, queue)).protocol !== 2) throw new Error('当前账号尚未启用 v2 队列协议。');
+      if (!cache.initialized) throw new Error('请先联网读取此账号的云端数据。');
+      await check();
+      // Never import the file's snapshot. Store the preceding requests first
+      // so a partial IndexedDB failure cannot release a dependent v2 command.
+      if (legacy !== cache.pending) {
+        cache.pending = legacy;
+        await cacheWrite(user, cache);
+      }
+      if (commands !== queue.pending) {
+        queue.pending = commands;
+        await commandsWrite(user, queue);
+      }
+      await check();
+      await synchronize(user, cache, !queue.pending.length);
+      await synchronizeCommands(user, queue, cache);
+      await check();
+      announce();
+      return { pending: cache.pending.length + queue.pending.length, conflict: cache.conflict ?? queue.conflict };
+    }),
     recoverTimer: (record, timer, expectedTimer, selections) => mutate(state => {
       const existing = state.sessions.find(session => session.id === record.id);
       if (existing) {
@@ -298,13 +382,17 @@ export async function openCloudRepository(): Promise<CloudRepository> {
     close: () => { closed = true; },
   };
 }
-export async function discardPending() {
+export async function discardPending(expected: Awaited<ReturnType<typeof outboxBackup>>) {
   const user = await owner();
   await exclusive(user, async () => {
     const cache = await cacheRead(user);
+    const queue = await commandsRead(user);
+    if (user !== expected.accountId || !equal(cache.pending, expected.cache.pending) ||
+        !equal(queue.pending, expected.commands.pending)) {
+      throw new Error('队列在下载后发生变化，已保留全部请求，请重新导出核对。');
+    }
     cache.pending = []; delete cache.conflict;
     await cacheWrite(user, cache);
-    const queue = await commandsRead(user);
     queue.pending = []; delete queue.conflict;
     await commandsWrite(user, queue);
   });
@@ -317,4 +405,11 @@ export async function pendingBackup() {
 export async function commandBackup() {
   const user = await owner();
   return exclusive(user, () => commandsRead(user));
+}
+
+export async function outboxBackup() {
+  const accountId = await owner();
+  return exclusive(accountId, async () => ({
+    accountId, cache: await cacheRead(accountId), commands: await commandsRead(accountId),
+  }));
 }

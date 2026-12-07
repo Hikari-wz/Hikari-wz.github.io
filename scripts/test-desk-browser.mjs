@@ -143,7 +143,7 @@ const server=createServer(async(req,res)=>{
     const path=url.pathname.endsWith('/')?url.pathname+'index.html':url.pathname;
     const bytes=await readFile(join(serveLegacy ? join(legacyDir,'dist') : 'dist-cloud',path));
     res.writeHead(200,{'Content-Type':mime[path.split('.').pop()]??'application/octet-stream','Cache-Control':'no-store'}).end(bytes);
-  }catch(error){if(url.pathname.startsWith('/rest/'))console.log('Expected API rejection:',error.code??'error');send(error.code?400:404,{code:error.code,message:error.message});}
+  }catch(error){if(url.pathname.startsWith('/rest/'))console.log('Expected API rejection:',error.code??'error');send(error.code?400:404,{code:error.code,message:error.message,details:error.detail});}
 });
 server.listen(0,'127.0.0.1'); await once(server,'listening');
 const base='http://127.0.0.1:'+server.address().port;
