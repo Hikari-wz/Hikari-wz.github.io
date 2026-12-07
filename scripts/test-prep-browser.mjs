@@ -617,3 +617,234 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     await Promise.all(contexts.map(context => context.close()));
   }
 }
+
+export async function testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy }) {
+  const { mkdir } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { localClock, monday, shiftDay } = await import('../src/features/study/time.ts');
+  const artifactDir = process.env.ROLLING_PREP_SCREENSHOTS;
+  if (artifactDir) await mkdir(artifactDir, { recursive: true });
+  const context = await browser.newContext({ baseURL: base, viewport: { width: 1366, height: 900 } });
+  const mobile = await browser.newContext({ ...devices['iPhone 13'], baseURL: base });
+  const legacy = await browser.newContext({ ...devices['iPhone 13'], baseURL: base, acceptDownloads: true });
+  const desktop = await context.newPage();
+  const phone = await mobile.newPage();
+  const oldStudy = await legacy.newPage();
+  for (const page of [desktop, phone, oldStudy]) page.setDefaultTimeout(15_000);
+  const synced = page => page.locator('[data-sync]').filter({ hasText: '已同步' }).waitFor();
+  const currentRows = () => database.snapshot(userA);
+  const cmd = async (changes, command, id = randomUUID()) => (await database.as(userA,
+    'select public.desk_commit_v2($1,$2,$3) as data',
+    [id, JSON.stringify(changes), JSON.stringify(command)])).rows[0].data;
+  const seed = await currentRows();
+  const state = materialize(seed);
+  const term = state.academic.terms.find(item => item.id === state.academic.currentTerm) ?? state.academic.terms[0];
+  const today = localClock(Date.now(), state.settings.timezone).day;
+  const week = monday(today);
+  const oldWeek = shiftDay(week, -21);
+  const nextWeek = shiftDay(week, 7);
+  term.from = term.from < oldWeek ? term.from : oldWeek;
+  term.through = term.through > nextWeek ? term.through : shiftDay(nextWeek, 6);
+  const scope = { termId: term.id, courseId: 'school-0' };
+  const seedTask = (id, title, executionWeek, position) => ({
+    id, ...scope, title, notes: '', week: executionWeek, done: false, position,
+  });
+  const paths = ['/desk/study/', '/desk/academic/', route, '/desk/data/'];
+  const taskPairs = paths.map((_, index) => [
+    seedTask('rolling-valid-' + index, '合成计时有效项 ' + index, week, 200 + index * 2),
+    seedTask('rolling-skip-' + index, '合成计时失效项 ' + index, week, 201 + index * 2),
+  ]);
+  const backlog = seedTask('rolling-backlog', '合成跨周补学任务', oldWeek, 100);
+  const archive = seedTask('rolling-archive', '合成归档任务', week, 101);
+  const merge = seedTask('rolling-merge', '合成重复练习', week, 102);
+  const mergeTarget = seedTask('rolling-target', '合成保留练习', week, 103);
+  const offlineTask = seedTask('rolling-offline', '合成旧版离线勾选', week, 104);
+  (state.prepTasks ??= []).push(backlog, archive, merge, mergeTarget, offlineTask, ...taskPairs.flat());
+  const offlineTimer = { id: randomUUID(), subjectId: scope.courseId, day: today,
+    startedAt: Date.now() - 180_000, elapsedMs: 180_000, runningSince: null };
+  state.timer = offlineTimer;
+  await database.commit(userA, randomUUID(), diff(seed, state));
+
+  const detail = route + '?' + new URLSearchParams({ term: scope.termId, course: scope.courseId, week });
+  const button = (page, title) => page.getByRole('button', { name: title, exact: true });
+  const task = (page, id) => page.locator('[data-task-id="' + id + '"]:visible');
+  try {
+    const useNewBuild = await loadLegacyStudy();
+    try {
+      await login(oldStudy, 'a@example.test', '/desk/study/');
+      await oldStudy.waitForFunction(() => navigator.serviceWorker.controller !== null);
+      await oldStudy.reload();
+      await synced(oldStudy);
+      await oldStudy.locator('[data-timer-finish]:visible').first().click();
+      const legacyDialog = oldStudy.locator('dialog[open]');
+      await legacyDialog.getByRole('checkbox', { name: offlineTask.title }).check();
+      await legacy.setOffline(true);
+      await button(legacyDialog, '保存学习记录').click();
+      await legacyDialog.waitFor({ state: 'hidden' });
+    } finally {
+      useNewBuild();
+    }
+
+    await database.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    const archivedOfflineTask = (await currentRows()).find(row => row.id === offlineTask.id);
+    const offlineReason = '合成离线期间归档';
+    await cmd([{ ...archivedOfflineTask, expected: archivedOfflineTask.version, payload: {
+      ...archivedOfflineTask.payload, reason: offlineReason, disposition: 'archived',
+    } }], { type: 'manual', actions: [{ id: offlineTask.id, expected: archivedOfflineTask.version,
+      action: 'archive', reason: offlineReason }] });
+    await legacy.setOffline(false);
+    await oldStudy.evaluate(() => window.dispatchEvent(new Event('online')));
+    await oldStudy.locator('[data-sync]').filter({ hasText: '冲突' }).waitFor();
+    assert.equal(materialize(await currentRows()).sessions.some(session => session.id === offlineTimer.id), false);
+    const recovery = await legacy.newPage();
+    recovery.on('dialog', dialog => dialog.accept());
+    await recovery.goto('/desk/data/');
+    await recovery.locator('[data-sync]').filter({ hasText: '冲突' }).waitFor();
+    const downloaded = recovery.waitForEvent('download');
+    await recovery.locator('[data-outbox]').click();
+    const outbox = await downloaded;
+    const outboxFile = await outbox.path();
+    const exported = JSON.parse(await readFile(outboxFile, 'utf8'));
+    assert.equal(exported.cache.pending.length, 1);
+    assert.ok(exported.cache.pending[0].changes.some(row => row.id === offlineTimer.id && row.kind === 'sessions'));
+    await recovery.locator('[data-discard]').click();
+    await synced(recovery);
+    await recovery.locator('input[data-source]').setInputFiles(outboxFile);
+    await button(recovery, '确认恢复计时').click();
+    await recovery.locator('[data-message]').filter({ hasText: '云端已确认学习记录' }).waitFor();
+    assert.equal(materialize(await currentRows()).sessions.filter(session => session.id === offlineTimer.id).length, 1);
+    await oldStudy.evaluate(() => window.dispatchEvent(new Event('online')));
+    await synced(oldStudy);
+    await button(oldStudy, '快速补录').click();
+    const quickEntry = oldStudy.locator('form[data-form=session]');
+    await quickEntry.getByLabel('科目或项目').selectOption('school-0');
+    await quickEntry.getByLabel('实际时长').fill('17');
+    await button(quickEntry, '保存学习记录').click();
+    await oldStudy.locator('#study-status').filter({ hasText: '学习记录已保存' }).waitFor();
+    console.log('Cache-first baseline Study PWA: pure Study write, mixed offline 22023, export and upgraded timer recovery verified.');
+
+    await login(desktop, 'a@example.test', detail);
+    await login(phone, 'a@example.test', detail);
+    const pool = desktop.locator('details').filter({ has: desktop.getByText(/^待补学池（/) });
+    await pool.locator('summary').click();
+    assert.equal(await pool.locator('[data-task-id=rolling-backlog]').count(), 1);
+    await pool.locator('[data-task-id=rolling-backlog]').getByRole('button', { name: '结转' }).click();
+    const move = desktop.locator('dialog[open]');
+    await move.getByLabel('新执行周（周一）').fill(nextWeek);
+    await move.getByLabel('原因').fill('合成结转理由');
+    await button(move, '确认结转').click();
+    await move.waitFor({ state: 'hidden' });
+    const moved = materialize(await currentRows()).prepTasks.find(item => item.id === backlog.id);
+    assert.equal(moved.week, nextWeek);
+    assert.equal(moved.originalWeek, oldWeek);
+    assert.equal(moved.originBasis, 'observed');
+
+    await button(task(desktop, archive.id), '归档').click();
+    const archiveDialog = desktop.locator('dialog[open]');
+    await archiveDialog.getByLabel('原因').fill('合成归档理由');
+    await button(archiveDialog, '确认归档').click();
+    await archiveDialog.waitFor({ state: 'hidden' });
+    assert.match(await task(desktop, archive.id).innerText(), /已归档/);
+
+    await button(task(desktop, merge.id), '合并').click();
+    const mergeDialog = desktop.locator('dialog[open]');
+    await mergeDialog.getByLabel('保留的任务').selectOption(mergeTarget.id);
+    await mergeDialog.getByLabel('原因').fill('合成合并理由');
+    await button(mergeDialog, '确认合并').click();
+    await mergeDialog.waitFor({ state: 'hidden' });
+    assert.match(await task(desktop, merge.id).innerText(), /已合并/);
+
+    for (const [label, page] of [['desktop', desktop], ['mobile', phone]]) {
+      await page.reload();
+      await synced(page);
+      await page.getByText('历史与执行统计', { exact: true }).click();
+      await page.getByText(/全部执行 \d+\/\d+/).waitFor();
+      for (const theme of ['light', 'dark']) {
+        await page.getByLabel('主题偏好').selectOption(theme);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        if (artifactDir) await page.screenshot({ path: join(artifactDir, `rolling-prep-${label}-${theme}.png`), fullPage: true });
+      }
+    }
+
+    for (const [index, pathname] of paths.entries()) {
+      const [valid, stale] = taskPairs[index];
+      const rows = await currentRows();
+      const next = materialize(rows);
+      next.timer = { id: randomUUID(), subjectId: scope.courseId, day: today,
+        startedAt: Date.now() - 180_000, elapsedMs: 180_000, runningSince: null };
+      await database.commit(userA, randomUUID(), diff(rows, next));
+      await desktop.goto(pathname);
+      await synced(desktop);
+      await desktop.locator('[data-timer-finish]:visible').first().click();
+      const dialog = desktop.locator('dialog[open]');
+      await dialog.getByRole('checkbox', { name: valid.title }).check();
+      await dialog.getByRole('checkbox', { name: stale.title }).check();
+      assert.equal(await dialog.getByRole('checkbox', { name: archive.title }).count(), 0);
+      const fresh = (await currentRows()).find(row => row.id === stale.id);
+      const reason = '合成并发归档';
+      await cmd([{ ...fresh, expected: fresh.version, payload: {
+        ...fresh.payload, reason, disposition: 'archived',
+      } }], { type: 'manual', actions: [{ id: stale.id, expected: fresh.version, action: 'archive', reason }] });
+      await button(dialog, '保存学习记录').click();
+      await dialog.waitFor({ state: 'hidden' });
+      const final = materialize(await currentRows());
+      assert.equal(final.sessions.filter(session => session.id === next.timer.id).length, 1);
+      assert.equal(final.timer, null);
+      assert.equal(final.prepTasks.find(item => item.id === valid.id).done, true);
+      assert.equal(final.prepTasks.find(item => item.id === stale.id).done, false);
+      assert.equal((await database.db.query(
+        "select count(*)::int as count from desk_private.prep_events where user_id=$1 and task_id=$2 and action='timerFinish'",
+        [userA, valid.id])).rows[0].count, 1);
+    }
+    console.log('Rolling Prep browser: lifecycle, history, desktop/mobile light/dark and stale selections on all four workbenches verified.');
+
+    const scaleRows = await database.snapshot(userB);
+    const scale = materialize(scaleRows);
+    if (!scale.academic.terms.length) {
+      scale.academic.terms.push(structuredClone(term));
+      scale.academic.currentTerm = term.id;
+      for (const course of term.courses) {
+        const subject = state.subjects.find(item => item.id === course.subjectId);
+        if (subject && !scale.subjects.some(item => item.id === subject.id)) scale.subjects.push(subject);
+      }
+    }
+    scale.prepTasks = Array.from({ length: 500 }, (_, position) => ({
+      ...seedTask('scale-task-' + position, '合成规模任务', week, position),
+      termId: scale.academic.terms[0].id, notes: 'x'.repeat(10_000),
+    }));
+    await database.commit(userB, randomUUID(), diff(scaleRows, scale));
+    await database.db.query('select desk_private.enable_rolling_prep($1)', [userB]);
+    const sizeContext = await browser.newContext({ baseURL: base });
+    try {
+      const dataPage = await sizeContext.newPage();
+      await login(dataPage, 'b@example.test', '/desk/data/');
+      const storedRows = () => dataPage.evaluate(userId => new Promise((resolve, reject) => {
+        const db = indexedDB.open('hikari-desk-cloud-v1', 1);
+        db.onerror = () => reject(db.error);
+        db.onsuccess = () => {
+          const request = db.result.transaction('accounts').objectStore('accounts').get(userId);
+          request.onerror = () => { db.result.close(); reject(request.error); };
+          request.onsuccess = () => {
+            db.result.close();
+            resolve(JSON.stringify(request.result.rows));
+          };
+        };
+      }), userB);
+      const before = await storedRows();
+      await database.db.query(`
+        insert into desk_private.prep_events
+          (user_id,seq,item_index,operation_id,task_id,term_id,course_id,action,accepted_at,planning_timezone,after_state)
+        select e.user_id,series.seq,0,gen_random_uuid(),e.task_id,e.term_id,e.course_id,'edit',e.accepted_at,e.planning_timezone,e.after_state
+        from generate_series(2,5001) series(seq)
+        join desk_private.prep_events e on e.user_id=$1 and e.seq=1 and e.item_index=(series.seq-2)%500
+      `, [userB]);
+      await database.db.query('update desk_private.prep_coverage set last_seq=5001 where user_id=$1', [userB]);
+      await dataPage.reload();
+      await synced(dataPage);
+      assert.equal(await storedRows(), before);
+      console.log('500 tasks, 5,000 added events: unchanged business rows in browser IndexedDB (%d JSON bytes).', Buffer.byteLength(before));
+    } finally { await sizeContext.close(); }
+  } finally {
+    await Promise.all([context.close(), mobile.close(), legacy.close()]);
+  }
+}

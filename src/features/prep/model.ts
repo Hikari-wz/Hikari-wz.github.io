@@ -2,6 +2,9 @@ import { monday, validDay } from '../study/time.ts';
 
 export type { DeskData } from '../academic/model.ts';
 
+export type PrepDisposition = 'active' | 'archived' | 'merged' | 'voided';
+export type PrepOriginBasis = 'observed' | 'created';
+
 export interface PrepTask {
   id: string;
   // Resolve course labels from subjects; a historical ID may no longer be in the term's current course list.
@@ -13,7 +16,19 @@ export interface PrepTask {
   done: boolean;
   position: number;
   sourceKey?: string;
+  originalWeek?: string;
+  originBasis?: PrepOriginBasis;
+  disposition?: PrepDisposition;
+  reason?: string;
+  mergedInto?: string;
+  estimateMinutes?: number;
 }
+
+export const prepDisposition = (task: Pick<PrepTask, 'disposition'>) => task.disposition ?? 'active';
+export const prepOriginalWeek = (task: Pick<PrepTask, 'week' | 'originalWeek'>) => task.originalWeek ?? task.week;
+export const prepOriginBasis = (task: Pick<PrepTask, 'originBasis'>) => task.originBasis ?? 'observed';
+export const prepTaskIsActionable = (task: Pick<PrepTask, 'disposition' | 'done'>) =>
+  prepDisposition(task) === 'active' && !task.done;
 
 export interface PrepMaterial {
   id: string;
@@ -83,6 +98,28 @@ export function validatePrepData(value: unknown, catalog: PrepCatalog): asserts 
     if (!subject || subject.track !== 'school') fail('备考任务必须引用存在的校内课程：' + item.courseId);
     if (!terms.has(item.termId)) fail('备考任务必须引用存在的学期：' + item.termId);
     if (Object.hasOwn(item, 'sourceKey') && !label(item.sourceKey, 500)) fail('备考任务来源标识格式无效：' + item.id);
+    if (Object.hasOwn(item, 'originalWeek') !== Object.hasOwn(item, 'originBasis') ||
+        (Object.hasOwn(item, 'originalWeek') &&
+          (!text(item.originalWeek, 10) || !validDay(item.originalWeek) || monday(item.originalWeek) !== item.originalWeek ||
+            (item.originBasis !== 'observed' && item.originBasis !== 'created')))) {
+      fail('备考任务原始周或来源依据无效：' + item.id);
+    }
+    if (Object.hasOwn(item, 'estimateMinutes') &&
+        (!Number.isSafeInteger(item.estimateMinutes) || Number(item.estimateMinutes) < 1 || Number(item.estimateMinutes) > 10_080)) {
+      fail('备考任务估时必须是 1 至 10080 分钟的整数：' + item.id);
+    }
+    const disposition = Object.hasOwn(item, 'disposition') ? item.disposition : 'active';
+    if (disposition === 'active') {
+      if (Object.hasOwn(item, 'reason') || Object.hasOwn(item, 'mergedInto')) fail('活动任务不能带处置信息：' + item.id);
+    } else {
+      if (disposition !== 'archived' && disposition !== 'merged' && disposition !== 'voided') {
+        fail('备考任务处置状态无效：' + item.id);
+      }
+      if (item.done || !label(item.reason, 500) ||
+          (disposition === 'merged' ? !identifier(item.mergedInto) || item.mergedInto === item.id : Object.hasOwn(item, 'mergedInto'))) {
+        fail('备考任务处置信息无效：' + item.id);
+      }
+    }
   }
 
   const materialIds = new Set<string>();

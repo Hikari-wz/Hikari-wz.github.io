@@ -31,5 +31,44 @@ do $$ begin
   if (select count(*) from public.desk_entities where kind='sessions' and not deleted) <> 1 then raise exception 'Owner data changed by other account'; end if;
 end $$;
 reset role;
+select desk_private.enable_rolling_prep(current_setting('desk_test.user_a')::uuid);
+set local role authenticated;
+select set_config('request.jwt.claim.sub',current_setting('desk_test.user_a'),true);
+do $$ begin
+  if public.desk_prep_status()->>'protocol' <> '2' then raise exception 'Protocol switch not visible'; end if;
+  begin
+    perform desk_private.desk_commit_core(gen_random_uuid(),'[]'::jsonb);
+    raise exception 'Shared core unexpectedly executable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform * from desk_private.prep_events;
+    raise exception 'Private ledger unexpectedly readable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.desk_commit_v2(gen_random_uuid(),
+      '[{"kind":"prep_events","id":"forged","ordinal":0,"expected":null,"deleted":false,"payload":{}}]',
+      '{"type":"restore","actions":[]}');
+    raise exception 'Protected payload accepted by direct handler';
+  exception when invalid_parameter_value then null; end;
+  begin
+    perform public.desk_commit(gen_random_uuid(),
+      '[{"kind":"prepTasks","id":"legacy","ordinal":0,"expected":null,"deleted":true,"payload":null}]');
+    raise exception 'Legacy Prep writer was not fenced';
+  exception when invalid_parameter_value then null; end;
+end $$;
+select set_config('request.jwt.claim.sub',current_setting('desk_test.user_b'),true);
+do $$ begin
+  if public.desk_prep_status()->>'protocol' <> '1' then raise exception 'Cross-account coverage leak'; end if;
+  if public.desk_prep_history('term','course',0,0,0)->'events' <> '[]'::jsonb then raise exception 'Cross-account event leak'; end if;
+end $$;
+reset role;
+set local role anon;
+do $$ begin
+  begin
+    perform public.desk_prep_status();
+    raise exception 'Anonymous Prep RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+end $$;
+reset role;
 rollback;
 select 'PASS: actual project PostgreSQL role/claims isolation; all synthetic users and records rolled back' as verification;

@@ -1,14 +1,15 @@
 import { currentTerm, inTerm, type DeskData } from '../academic/model.ts';
-import type { PrepTask } from '../prep/model.ts';
+import { prepTaskIsActionable, type PrepTask } from '../prep/model.ts';
 import type { Session, Timer } from '../study/model.ts';
 import { timerMs } from '../study/planning.ts';
 import { channelName, requireCurrent, type StudyRepository } from '../study/storage.ts';
 import { localClock, monday, validDay } from '../study/time.ts';
 import { qualityOptions, sessionForm, subjectName, timerText } from '../study/views.ts';
-import { pendingWriteMessage, type openCloudRepository } from './repository.ts';
+import { pendingWriteMessage, type openCloudRepository, type PrepWrite } from './repository.ts';
 
 type TimerContext = { timerId: string; prepTaskId: string; taskTitle: string; termId: string; courseId: string; week: string };
-type Repository = StudyRepository & Partial<Pick<Awaited<ReturnType<typeof openCloudRepository>>, 'updateWithOutcome'>>;
+type Repository = StudyRepository & Partial<Pick<Awaited<ReturnType<typeof openCloudRepository>>,
+  'updateWithOutcome' | 'prepProtocol' | 'taskVersions'>>;
 type TimerAction = 'pause' | 'resume' | 'finish';
 const contextKey = 'hikari-desk-timer-context';
 const activeMessage = '已有一项活动计时。请先在工作台计时条暂停或结算，结算后可开始新的计时。';
@@ -33,7 +34,7 @@ function storeContext(value?: TimerContext) {
 
 function eligibleTasks(data: DeskData, subject: string, day: string) {
   const week = monday(day);
-  return (data.prepTasks ?? []).filter(task => !task.done && task.courseId === subject && task.week === week)
+  return (data.prepTasks ?? []).filter(task => prepTaskIsActionable(task) && task.courseId === subject && task.week === week)
     .sort((a, b) => a.position - b.position);
 }
 
@@ -177,10 +178,10 @@ export function createTimerBar(root: HTMLElement, content: HTMLElement, options:
   }
   setInterval(() => tick(), 1000);
 
-  async function write(change: Parameters<StudyRepository['update']>[0]) {
+  async function write(change: Parameters<StudyRepository['update']>[0], prep?: PrepWrite) {
     const repository = options.repository();
     if (!repository || root.inert) throw new Error('当前页面无法写入计时，请重新打开。');
-    if (repository.updateWithOutcome) return repository.updateWithOutcome(change);
+    if (repository.updateWithOutcome) return repository.updateWithOutcome(change, undefined, prep);
     return { data: await repository.update(change), outcome: 'confirmed' as const };
   }
 
@@ -235,7 +236,10 @@ export function createTimerBar(root: HTMLElement, content: HTMLElement, options:
         if (!state.subjects.some(subject => subject.id === subjectId && !subject.archived)) {
           throw new Error('请选择当前可用的科目或项目。');
         }
-        if (task) requireCurrent(state.prepTasks?.find(row => row.id === task.id), task);
+        if (task) {
+          if (!prepTaskIsActionable(task)) throw new Error('该任务当前不可执行。');
+          requireCurrent(state.prepTasks?.find(row => row.id === task.id), task);
+        }
         state.timer = { id, subjectId, day: localClock(instant, state.settings.timezone).day,
           startedAt: instant, elapsedMs: 0, runningSince: instant };
       });
@@ -259,13 +263,16 @@ export function createTimerBar(root: HTMLElement, content: HTMLElement, options:
         }
       });
       accept(saved, action === 'finish' ? '计时已暂停，请核对记录时长。' : '计时状态已保存。');
-      if (action === 'finish') showSettlement(trigger, saved.data, saved.outcome === 'confirmed' ? '' : pendingWriteMessage(saved.outcome));
+      if (action === 'finish') await showSettlement(trigger, saved.data, saved.outcome === 'confirmed' ? '' : pendingWriteMessage(saved.outcome));
     });
   }
 
-  function showSettlement(trigger: HTMLButtonElement, initial: DeskData, pauseNotice: string) {
+  async function showSettlement(trigger: HTMLButtonElement, initial: DeskData, pauseNotice: string) {
     const snapshotTimer = initial.timer!;
     const context = timerContext(snapshotTimer);
+    const repository = options.repository();
+    const rolling = await repository?.prepProtocol?.() === 2;
+    const versions = rolling ? await repository?.taskVersions?.(initial.prepTasks ?? []) ?? {} : {};
     const dialog = document.createElement('dialog');
     modal = dialog;
     dialog.className = 'study-card workbench-timer-dialog';
@@ -332,6 +339,13 @@ export function createTimerBar(root: HTMLElement, content: HTMLElement, options:
       status.textContent = '正在保存计时记录…';
       dialog.querySelector('[role="alert"]')!.textContent = '';
       void run(submitter, '正在保存计时记录…', async () => {
+        const selectedTasks = available.filter(row => selected.has(row.id));
+        const unavailable: string[] = [];
+        const intent: PrepWrite | undefined = rolling ? { type: 'timerFinish', selections: selectedTasks.flatMap(task => {
+          const expected = versions[task.id];
+          if (expected === undefined) { unavailable.push(task.title + '（已变更）'); return []; }
+          return [{ id: task.id, expected }];
+        }) } : undefined;
         const saved = await write(state => {
           requireCurrent(state.timer, snapshotTimer);
           if (!validDay(record.day) || record.day > localClock(Date.now(), state.settings.timezone).day) {
@@ -342,21 +356,25 @@ export function createTimerBar(root: HTMLElement, content: HTMLElement, options:
           }
           if (target && !canRecordResult(state, record)) throw new Error('该日期或科目当前无法关联学期成果，可先保存计时记录。');
           const latest = eligibleTasks(state, record.subjectId, record.day);
-          for (const task of available.filter(row => selected.has(row.id))) {
+          for (const task of rolling ? [] : selectedTasks) {
             const current = latest.find(row => row.id === task.id);
-            requireCurrent(current, task);
-            current!.done = true;
+            if (current && JSON.stringify(current) === JSON.stringify(task)) current.done = true;
+            else unavailable.push(task.title + '（已变更）');
           }
           if (state.sessions.some(item => item.id === record.id)) throw new Error('该计时已经有一条学习记录。');
           state.sessions.push(record);
           state.timer = null;
-        });
+        }, intent);
+        const reasons = { missing: '已不存在', terminal: '已处置', done: '已完成', scope: '执行周或课程已变更', changed: '已变更' };
+        for (const skipped of ('skipped' in saved ? saved.skipped : undefined) ?? []) {
+          unavailable.push((selectedTasks.find(task => task.id === skipped.id)?.title ?? skipped.id) + '（' + reasons[skipped.reason] + '）');
+        }
         storeContext();
         const url = '/desk/academic/?' + new URLSearchParams({ view: 'results', subject: record.subjectId, session: record.id });
-        if (target && saved.outcome === 'pending') resultLink = url;
-        accept(saved, '学习记录已保存。');
+        if (target && (saved.outcome === 'pending' || unavailable.length)) resultLink = url;
+        accept(saved, '学习记录已保存。' + (unavailable.length ? '已略过任务：' + unavailable.join('、') + '。' : ''));
         dialog.close();
-        if (target && saved.outcome === 'confirmed') location.assign(url);
+        if (target && saved.outcome === 'confirmed' && !unavailable.length) location.assign(url);
       }).finally(() => {
         inputs.disabled = false;
         status.textContent = pauseNotice;

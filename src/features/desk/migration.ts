@@ -1,5 +1,5 @@
 import type { DeskData } from '../academic/model.ts';
-import type { PrepMaterial } from '../prep/model.ts';
+import { prepDisposition, type PrepMaterial, type PrepTask } from '../prep/model.ts';
 import { assertValid } from '../study/storage.ts';
 import { canonical, equal, flatten, keyOf, materialize, type Entity } from './entities.ts';
 export interface Conflict { key: string; cloud: unknown; source: unknown; reason: string; keepCloudOnly?: boolean }
@@ -14,7 +14,7 @@ export function fileMergeBlocked(current: PrepMaterial, incoming?: PrepMaterial)
 }
 export const totals = (data: DeskData) => ({ count: data.sessions.length, minutes: data.sessions.reduce((n, row) => n + row.minutes, 0) });
 // Preview is recomputed in the committing transaction. It never writes or modifies a source.
-export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<string> = new Set(), choices: Record<string, 'cloud' | 'source' | 'both'> = {}, sourceDeleted: Entity[] = []): Preview {
+export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<string> = new Set(), choices: Record<string, 'cloud' | 'source' | 'both'> = {}, sourceDeleted: Entity[] = [], rolling = false): Preview {
   assertValid(cloud); assertValid(source);
   const target = new Map(flatten(cloud).map(row => [keyOf(row), row]));
   const conflicts: Conflict[] = [];
@@ -54,6 +54,39 @@ export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<str
     const key = keyOf(row);
     const old = target.get(key);
     if (deleted.has(key)) { conflict(key, row, old, '该标识在云端已删除；保留云端删除，或在原始备份中确认后另建记录。'); continue; }
+    if (rolling && row.kind === 'prepTasks' && !equal(old?.payload ?? null, row.payload)) {
+      const incoming = row.payload as PrepTask;
+      const current = old?.payload as PrepTask | undefined;
+      if (!current && prepDisposition(incoming) === 'active') {
+        delete incoming.originalWeek;
+        delete incoming.originBasis;
+        delete incoming.disposition;
+        incoming.position = Math.max(-1, ...[...target.values()].filter(candidate => {
+          if (candidate.kind !== 'prepTasks') return false;
+          const task = candidate.payload as PrepTask;
+          return task.termId === incoming.termId && task.courseId === incoming.courseId && task.week === incoming.week &&
+            prepDisposition(task) === 'active';
+        }).map(candidate => (candidate.payload as PrepTask).position)) + 1;
+      } else {
+        const editable = ({ title, notes, estimateMinutes, originalWeek, originBasis, disposition, ...protectedFields }: PrepTask) =>
+          protectedFields;
+        const allowed = current && !current.done && prepDisposition(current) === 'active' &&
+          prepDisposition(incoming) === 'active' && equal(editable(current), editable(incoming)) &&
+          (!incoming.originalWeek || incoming.originalWeek === current.originalWeek) &&
+          (!incoming.originBasis || incoming.originBasis === current.originBasis);
+        if (!allowed) {
+          if (choices[key] !== 'cloud') conflicts.push({
+            key, cloud: current ?? null, source: incoming, reason: '来源试图恢复受保护的任务状态。请保留云端状态或跳过来源。',
+            keepCloudOnly: true,
+          });
+          continue;
+        }
+        const candidate = { ...current, title: incoming.title, notes: incoming.notes };
+        if (incoming.estimateMinutes === undefined) delete candidate.estimateMinutes;
+        else candidate.estimateMinutes = incoming.estimateMinutes;
+        row.payload = candidate;
+      }
+    }
     if (old) {
       if (equal(old.payload, row.payload)) duplicates++;
       else if (row.kind === 'versions') {
@@ -86,6 +119,11 @@ export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<str
     const key = keyOf(row);
     if (deleted.has(key)) { duplicates++; continue; }
     const old = target.get(key);
+    if (rolling && row.kind === 'prepTasks') {
+      if (choices[key] !== 'cloud') conflicts.push({ key, cloud: old?.payload ?? null, source: null,
+        reason: '受保护的备考任务删除记录不能通过浏览器备份新增或覆盖。', keepCloudOnly: true });
+      continue;
+    }
     if (old?.kind === 'prepMaterials' && fileMergeBlocked(old.payload as PrepMaterial)) {
       if (choices[key] !== 'cloud') conflicts.push({
         key, cloud: old.payload, source: null, reason: fileMergeMessage, keepCloudOnly: true,

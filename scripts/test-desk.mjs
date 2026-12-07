@@ -353,3 +353,69 @@ test('actual PostgreSQL migration, prep references, immutable storage paths, ano
     await assert.rejects(finishUpload(), /row-level security/i);
   } finally { await db.close(); }
 });
+
+test('Rolling Prep fences v1 after activation, preserves prior receipts, and protects task rows and private events', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data } = prepFixture();
+    const initialId = randomUUID();
+    const initialChanges = diff([], data);
+    const before = await fixture.commit(userA, initialId, initialChanges);
+    await assert.rejects(fixture.as(userA, 'select desk_private.enable_rolling_prep($1)', [userA]), {code:'42501'});
+    await assert.rejects(fixture.as(userA, 'select desk_private.desk_commit_core($1,$2)', [randomUUID(), '[]']), {code:'42501'});
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    assert.deepEqual(await fixture.snapshot(userA), before);
+    assert.deepEqual(await fixture.commit(userA, initialId, initialChanges), before);
+    const task = before.find(row => row.kind === 'prepTasks');
+    const change = {...task, expected:task.version, payload:{...task.payload, done:true}};
+    const command = {type:'manual',actions:[{id:task.id,expected:task.version,action:'complete'}]};
+    const v2 = async (id, changes, cmd) => (await fixture.as(userA,
+      'select public.desk_commit_v2($1,$2,$3) as result',
+      [id, JSON.stringify(changes), JSON.stringify(cmd)])).rows[0].result;
+    await assert.rejects(fixture.commit(userA,randomUUID(),[change]),{code:'22023'});
+    await assert.rejects(v2(randomUUID(),[{...change, payload:{...change.payload, originalWeek:'2026-12-21'}}],command),{code:'22023'});
+    await assert.rejects(v2(randomUUID(),[{...change, deleted:true,payload:null}],command),{code:'22023'});
+    const operationId = randomUUID();
+    const receipt = await v2(operationId,[change],command);
+    assert.deepEqual(await v2(operationId,[change],command),receipt);
+    await assert.rejects(v2(randomUUID(),[change],command),{code:'40001'});
+    const status = (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
+    assert.equal(status.protocol,2);
+    const history = (await fixture.as(userA,
+      'select public.desk_prep_history($1,$2,$3,0,0) as result',
+      [task.payload.termId,task.payload.courseId,status.upper])).rows[0].result;
+    assert.deepEqual(history.events.map(event=>event.action),['baseline','complete']);
+    assert.equal(history.events[1].after.originalWeek,task.payload.week);
+    assert.equal(history.events[1].after.originBasis,'observed');
+    const settings = before.find(row=>row.kind==='settings');
+    await fixture.commit(userA,randomUUID(),[{...settings,expected:settings.version,payload:{...settings.payload,timezone:'UTC'}}]);
+    const nextStatus = (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
+    assert.equal(nextStatus.pendingTimezone,'UTC');
+    assert.equal((await fixture.as(userB, 'select public.desk_prep_status() as status')).rows[0].status.protocol,1);
+    await assert.rejects(fixture.as(userA, 'select * from desk_private.prep_events'),{code:'42501'});
+  } finally {
+    await fixture.db.close();
+  }
+});
+
+test('Rolling Prep backup preview protects cloud dispositions, original weeks, completion and tombstones', () => {
+  const { data } = prepFixture();
+  data.prepTasks[0].disposition = 'archived';
+  data.prepTasks[0].reason = '已整理';
+  data.prepTasks[0].originalWeek = '2026-12-21';
+  data.prepTasks[0].originBasis = 'observed';
+  const { data: oldBackup } = prepFixture();
+  oldBackup.prepTasks[0].done = true;
+  const preview = mergePreview(data, oldBackup, new Set(), {}, [], true);
+  assert.equal(preview.conflicts[0].keepCloudOnly, true);
+  assert.deepEqual(preview.data.prepTasks, data.prepTasks);
+  const row = flatten(data).find(item => item.kind === 'prepTasks');
+  const tombstone = { ...row, deleted: true, payload: null };
+  const empty = structuredClone(data);
+  empty.prepTasks = [];
+  assert.equal(mergePreview(data, empty, new Set(), {}, [tombstone], true).conflicts[0].keepCloudOnly, true);
+  const restored = mergePreview(empty, oldBackup, new Set(), {}, [], true).data.prepTasks[0];
+  assert.equal(restored.id, oldBackup.prepTasks[0].id);
+  assert.equal(restored.done, true);
+  assert.equal(restored.originalWeek, undefined);
+});
