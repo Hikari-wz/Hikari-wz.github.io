@@ -218,3 +218,587 @@ test('simulator executes all six operations sequentially, tracks load feasibilit
     assert.equal(simulateDotProposal(env.proposal, data, context).ok, false);
   }
 });
+
+import { readFile } from 'node:fs/promises';
+import { result as makeResult, sharedExam } from './fixtures/academic.mjs';
+import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
+import { diff, materialize } from '../src/features/desk/entities.ts';
+import { backlogTasks, historyForWeek, initialPlanningWeek, organizedPositions, planningWeekAt } from '../src/features/prep/rolling.ts';
+import { shiftDay } from '../src/features/study/time.ts';
+import { dotSnapshot } from '../src/features/dot/snapshot.ts';
+
+function computeFutureFixtureWeeks() {
+  const knownSunday = Date.parse('2027-01-03T21:00:00+08:00');
+  const offset = Math.max(0, Math.ceil((Date.now() - knownSunday + 86_400_000) / 604_800_000) * 7);
+  const sundayAt = knownSunday + offset * 86_400_000;
+  const currentWeek = shiftDay('2026-12-28', offset);
+  const pastWeek = shiftDay(currentWeek, -7);
+  const targetWeek = shiftDay(currentWeek, 7);
+  const futureWeek = shiftDay(currentWeek, 14);
+  return { sundayAt, mondayMorning: sundayAt + 11 * 3_600_000, sundayLate: sundayAt + 3_600_000, pastWeek, currentWeek, targetWeek, futureWeek };
+}
+
+test('SQL security rollback suite, server whitelist table, snapshot scope, and cropped read-set conflicts', async () => {
+  const fixture = await deskDatabase();
+  try {
+    await fixture.db.exec(await readFile('supabase/tests/rls_rollback.sql', 'utf8'));
+
+    const { sundayAt, pastWeek, currentWeek, targetWeek, futureWeek } = computeFutureFixtureWeeks();
+    const { data, term } = academic();
+    term.from = shiftDay(currentWeek, -35);
+    term.through = shiftDay(currentWeek, 49);
+    const savedPlan = plan(data, 400);
+    savedPlan.week = targetWeek;
+    savedPlan.budget = calculateBudget(targetWeek, savedPlan.minutes, savedPlan.beforeExam, data.exams, data.settings);
+    data.plans.push(savedPlan);
+    data.prepTasks = [
+      { id: 'math-past', courseId: 'school-0', termId: term.id, week: pastWeek, title: '导数补学', notes: '参考 https://example.test/private-link', done: false, position: 0 },
+      { id: 'math-cur', courseId: 'school-0', termId: term.id, week: currentWeek, title: '积分周练', notes: '', done: false, position: 0 },
+      { id: 'math-done', courseId: 'school-0', termId: term.id, week: currentWeek, title: '已完成微积分', notes: '', done: true, position: 1 },
+      { id: 'math-next-a', courseId: 'school-0', termId: term.id, week: targetWeek, title: '级数专题 A', notes: '', done: false, position: 0 },
+      { id: 'math-next-b', courseId: 'school-0', termId: term.id, week: targetWeek, title: '级数专题 B', notes: '', done: false, position: 1 },
+      { id: 'en-cur', courseId: 'school-1', termId: term.id, week: currentWeek, title: '英语阅读独立项', notes: '', done: false, position: 0 },
+      { id: 'tombstone-seed', courseId: 'school-0', termId: term.id, week: targetWeek, title: '旧删除项', notes: '', done: false, position: 2 },
+    ];
+    const tombId = '12345678-1234-4234-8234-1234567890ab';
+    data.prepTasks[6].id = tombId;
+
+    for (const u of [userA, userB]) {
+      await fixture.commit(u, randomUUID(), diff([], data));
+    }
+    // Delete tombId on userA before enabling Rolling Prep so a real prepTasks tombstone exists.
+    const preRows = await fixture.snapshot(userA);
+    const withoutTomb = materialize(preRows);
+    withoutTomb.prepTasks = withoutTomb.prepTasks.filter(t => t.id !== tombId);
+    await fixture.commit(userA, randomUUID(), diff(preRows, withoutTomb));
+
+    const initialEstimates = { 'math-past': 60, 'math-cur': 60, 'math-next-a': 50, 'math-next-b': 50, 'en-cur': 45 };
+    for (const u of [userA, userB]) {
+      await fixture.db.query('select desk_private.enable_rolling_prep($1)', [u]);
+      const r0 = await fixture.snapshot(u);
+      const d0 = materialize(r0);
+      for (const [tid, mins] of Object.entries(initialEstimates)) {
+        const task = d0.prepTasks.find(t => t.id === tid);
+        if (task) task.estimateMinutes = mins;
+      }
+      const estChanges = diff(r0, d0);
+      await fixture.as(u, 'select public.desk_commit_v2($1,$2,$3)', [
+        randomUUID(),
+        JSON.stringify(estChanges),
+        JSON.stringify({ type: 'manual', actions: estChanges.map(c => ({ id: c.id, expected: c.expected, action: 'edit' })) }),
+      ]);
+      await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+        [u, new Date(sundayAt).toISOString()]);
+    }
+
+    // Cannot forge voided via desk_commit_v2 restore or manual.
+    const snapBefore = await fixture.snapshot(userA);
+    await assert.rejects(
+      fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+        randomUUID(),
+        JSON.stringify([{
+          kind: 'prepTasks', id: 'forged-void', expected: null, ordinal: 99, deleted: false,
+          payload: { id: 'forged-void', courseId: 'school-0', termId: term.id, week: targetWeek, title: '伪造 voided', notes: '', done: false, position: 9, disposition: 'voided', reason: '伪造' },
+        }]),
+        JSON.stringify({ type: 'restore', actions: [{ id: 'forged-void', expected: null, action: 'create' }] }),
+      ]),
+      { code: '22023' },
+    );
+
+    const readDot = async (u, bind = false, tId = null, wk = null) =>
+      (await fixture.as(u, 'select public.desk_dot_read($1,$2,$3) as r', [tId, wk, bind])).rows[0].r;
+    const previewRpc = async (u, raw) =>
+      (await fixture.as(u, 'select public.desk_dot_preview($1) as r', [raw])).rows[0].r;
+    const cmdRpc = async (u, opId, cmd) =>
+      (await fixture.as(u, 'select public.desk_dot_command($1,$2::jsonb) as r', [opId, JSON.stringify(cmd)])).rows[0].r;
+    const detailRpc = async (u, propId) =>
+      (await fixture.as(u, 'select public.desk_dot_proposal($1) as r', [propId])).rows[0].r;
+
+    const obs = await readDot(userA, true, term.id, targetWeek);
+    assert.ok(obs.snapshotId);
+    // Ordinary refresh never swaps or mutates original snapshotId.
+    assert.equal((await readDot(userA, false, term.id, targetWeek)).snapshotId, null);
+
+    // Server whitelist rejections (table-driven).
+    const badPayloads = [
+      '{"a":"' + 'x'.repeat(262_145) + '"}',
+      `{"schemaVersion":1,"schemaVersion":1,"proposalId":"${randomUUID()}","termId":"${term.id}","targetWeek":"${targetWeek}","summary":"s","snapshotId":"${obs.snapshotId}","operations":[{"action":"archive","taskId":"math-past","reason":"r"}]}`,
+      JSON.stringify(baseEnvelope([{ action: 'archive', taskId: 'math-past', reason: 'r' }], { termId: term.id, targetWeek, snapshotId: obs.snapshotId, approved: true })),
+      JSON.stringify(baseEnvelope([{ action: 'edit', taskId: 'math-done', fields: { title: '改已完成' }, reason: 'r' }], { termId: term.id, targetWeek, snapshotId: obs.snapshotId })),
+      JSON.stringify(baseEnvelope([{ action: 'create', taskId: tombId, courseId: 'school-0', week: targetWeek, title: '重用墓碑', reason: 'r' }], { termId: term.id, targetWeek, snapshotId: obs.snapshotId })),
+      JSON.stringify(baseEnvelope([
+        { action: 'merge', taskId: 'math-past', targetTaskId: 'math-cur', reason: 'r1' },
+        { action: 'merge', taskId: 'math-cur', targetTaskId: 'math-past', reason: 'cycle' },
+      ], { termId: term.id, targetWeek, snapshotId: obs.snapshotId })),
+      JSON.stringify(baseEnvelope([{ action: 'merge', taskId: 'math-past', targetTaskId: 'en-cur', reason: '跨课程合并' }], { termId: term.id, targetWeek, snapshotId: obs.snapshotId })),
+      // Wrong snapshotId, cross-account snapshotId, wrong targetWeek
+      JSON.stringify(baseEnvelope([{ action: 'archive', taskId: 'math-past', reason: 'r' }], { termId: term.id, targetWeek, snapshotId: randomUUID() })),
+      JSON.stringify(baseEnvelope([{ action: 'archive', taskId: 'math-past', reason: 'r' }], { termId: term.id, targetWeek: futureWeek, snapshotId: obs.snapshotId })),
+    ];
+    for (const raw of badPayloads) {
+      await assert.rejects(cmdRpc(userA, randomUUID(), { type: 'save', proposalJson: raw }), { code: '22023' });
+    }
+    // Cross-account userB trying to use userA's snapshotId is rejected.
+    await assert.rejects(
+      cmdRpc(userB, randomUUID(), {
+        type: 'save',
+        proposalJson: JSON.stringify(baseEnvelope([{ action: 'archive', taskId: 'math-past', reason: 'r' }], { termId: term.id, targetWeek, snapshotId: obs.snapshotId })),
+      }),
+      { code: '22023' },
+    );
+    // Missing budget coverage in manifest is rejected rather than backfilled from live desk_entities.
+    const strippedObs = await readDot(userA, true, term.id, targetWeek);
+    await fixture.db.query(
+      "update desk_private.dot_snapshots set manifest = jsonb_set(manifest, '{budgetVersions}', (manifest->'budgetVersions') - $2) where id = $1",
+      [strippedObs.snapshotId, futureWeek],
+    );
+    await assert.rejects(
+      cmdRpc(userA, randomUUID(), {
+        type: 'save',
+        proposalJson: JSON.stringify(baseEnvelope([
+          { action: 'reschedule', taskId: 'math-next-b', targetWeek: futureWeek, reason: '后移后续路线' },
+        ], { proposalId: randomUUID(), termId: term.id, targetWeek, snapshotId: strippedObs.snapshotId })),
+      }),
+      { code: '22023' },
+    );
+
+    // Client TypeScript preview and server SQL preview produce identical effects & load feasibility.
+    const validProposalId = randomUUID();
+    const validJson = JSON.stringify(baseEnvelope([
+      { action: 'reschedule', taskId: 'math-past', targetWeek, reason: '补齐导数前置' },
+      { action: 'reschedule', taskId: 'math-next-b', targetWeek: futureWeek, reason: '后移级数 B 留出预算' },
+      { action: 'edit', taskId: 'math-next-a', fields: { estimateMinutes: 65 }, reason: '按题量上调估时' },
+    ], { proposalId: validProposalId, termId: term.id, targetWeek, snapshotId: obs.snapshotId }));
+
+    const clientParsed = validateProposalEnvelope(validJson);
+    assert.equal(clientParsed.ok, true);
+    const clientSnap = dotSnapshot({ state: 'verified', observation: obs, pendingCount: 0 }, null, null, sundayAt);
+    const clientSim = simulateDotProposal(clientParsed.proposal, materialize(obs.rows), {
+      snapshotId: obs.snapshotId, termId: term.id, targetWeek, currentWeek,
+      asOfMs: sundayAt, timezone: clientSnap.timezone, tombstones: [tombId],
+    });
+    assert.equal(clientSim.ok, true);
+
+    const serverPrev = await previewRpc(userA, validJson);
+    assert.equal(serverPrev.ok, true);
+    assert.deepEqual(serverPrev.effects, clientSim.effects);
+    assert.deepEqual(serverPrev.preview.load, clientSim.preview.load);
+
+    // Save pending proposal: business rows in desk_entities remain byte-for-bit identical!
+    const beforeSaveRows = await fixture.snapshot(userA);
+    const saveOpId = randomUUID();
+    const saved = await cmdRpc(userA, saveOpId, { type: 'save', proposalJson: validJson, expectedEffects: serverPrev.effects });
+    assert.equal(saved.status, 'pending');
+    assert.deepEqual(await fixture.snapshot(userA), beforeSaveRows);
+    // Same proposalId + identical canonical content is idempotent; different content with same proposalId rejects.
+    assert.equal((await cmdRpc(userA, randomUUID(), { type: 'save', proposalJson: validJson })).idempotentReplay, true);
+    await assert.rejects(
+      cmdRpc(userA, randomUUID(), {
+        type: 'save',
+        proposalJson: JSON.stringify(baseEnvelope([{ action: 'archive', taskId: 'math-past', reason: '异文同 ID' }],
+          { proposalId: validProposalId, termId: term.id, targetWeek, snapshotId: obs.snapshotId })),
+      }),
+      { code: '22023' },
+    );
+
+    // Expiring and cleaning the temporary 7-day dot_snapshots row does NOT break the saved pending proposal!
+    // Unrelated changes (Study timer, self-study session, English task completion, English result, unrelated week plan) also DO NOT conflict!
+    await fixture.db.query("update desk_private.dot_snapshots set expires_at = $2::timestamptz - interval '1 second' where id = $1",
+      [obs.snapshotId, new Date(sundayAt).toISOString()]);
+    await readDot(userA, false, term.id, targetWeek); // triggers expiry cleanup of obs.snapshotId
+    assert.equal((await fixture.db.query('select count(*)::int as c from desk_private.dot_snapshots where id=$1', [obs.snapshotId])).rows[0].c, 0);
+
+    const rowsUnrelated = await fixture.snapshot(userA);
+    const unrelatedData = materialize(rowsUnrelated);
+    unrelatedData.timer = { id: 'unrelated-timer', subjectId: 'self-0', day: currentWeek, startedAt: sundayAt, elapsedMs: 120000, runningSince: null };
+    unrelatedData.sessions.push(record('self-session', 'self-0', 90, currentWeek));
+    unrelatedData.academic.results.push(makeResult('en-res', 'school-1', currentWeek, 88, { termId: term.id, at: sundayAt }));
+    const unrelatedPlan = plan(unrelatedData, 300);
+    unrelatedPlan.week = shiftDay(currentWeek, 21);
+    unrelatedPlan.budget = calculateBudget(unrelatedPlan.week, unrelatedPlan.minutes, unrelatedPlan.beforeExam, unrelatedData.exams, unrelatedData.settings);
+    unrelatedData.plans.push(unrelatedPlan);
+    await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(diff(rowsUnrelated, unrelatedData)), JSON.stringify({ type: 'business' }),
+    ]);
+    const rowsEnDone = await fixture.snapshot(userA);
+    const enDoneData = materialize(rowsEnDone);
+    enDoneData.prepTasks.find(t => t.id === 'en-cur').done = true;
+    const enChanges = diff(rowsEnDone, enDoneData);
+    await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(enChanges),
+      JSON.stringify({ type: 'manual', actions: [{ id: 'en-cur', expected: enChanges[0].expected, action: 'complete' }] }),
+    ]);
+
+    const cleanDetail = await detailRpc(userA, validProposalId);
+    assert.equal(cleanDetail.stale, false);
+    assert.deepEqual(cleanDetail.conflicts, []);
+
+    // Now trigger a true conflict: complete math-past (a task in the proposal).
+    // Pending proposal derives stale=true, refuses apply (40001), and can still be rejected with 0 task writes!
+    const rowsConflict = await fixture.snapshot(userA);
+    const conflictData = materialize(rowsConflict);
+    conflictData.prepTasks.find(t => t.id === 'math-past').done = true;
+    const conflictChanges = diff(rowsConflict, conflictData);
+    await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(conflictChanges),
+      JSON.stringify({ type: 'manual', actions: [{ id: 'math-past', expected: conflictChanges[0].expected, action: 'complete' }] }),
+    ]);
+
+    const staleDetail = await detailRpc(userA, validProposalId);
+    assert.equal(staleDetail.stale, true);
+    assert.ok(staleDetail.conflicts.some(c => c.path === 'prep.tasks.math-past'));
+    const rowsBeforeFailedApply = await fixture.snapshot(userA);
+    await assert.rejects(
+      cmdRpc(userA, randomUUID(), { type: 'apply', proposalId: validProposalId, expectedVersion: 1 }),
+      { code: '40001' },
+    );
+    assert.deepEqual(await fixture.snapshot(userA), rowsBeforeFailedApply);
+
+    const rejected = await cmdRpc(userA, randomUUID(), {
+      type: 'reject', proposalId: validProposalId, expectedVersion: 1, reason: '任务已在其他设备完成，拒绝旧提案',
+    });
+    assert.equal(rejected.status, 'rejected');
+    assert.deepEqual(await fixture.snapshot(userA), rowsBeforeFailedApply);
+
+    // Also verify group insertion, budget change, exam change, and session load degradation conflicts.
+    for (const scenario of ['groupInsert', 'budgetChange', 'examAdd', 'sessionOverload']) {
+      const snap = await readDot(userA, true, term.id, targetWeek);
+      const pid = randomUUID();
+      const pjson = JSON.stringify(baseEnvelope([
+        { action: 'edit', taskId: 'math-next-a', fields: { estimateMinutes: 150 }, reason: '测试冲突粒度' },
+      ], { proposalId: pid, termId: term.id, targetWeek, snapshotId: snap.snapshotId }));
+      await cmdRpc(userA, randomUUID(), { type: 'save', proposalJson: pjson });
+
+      const curRows = await fixture.snapshot(userA);
+      const curData = materialize(curRows);
+      if (scenario === 'groupInsert') {
+        const tail = Math.max(-1, ...curData.prepTasks
+          .filter(t => t.termId === term.id && t.courseId === 'school-0' && t.week === targetWeek && (t.disposition ?? 'active') === 'active')
+          .map(t => t.position));
+        curData.prepTasks.push({
+          id: 'inserted-' + randomUUID().slice(0, 8), courseId: 'school-0', termId: term.id,
+          week: targetWeek, title: '同组并发新增', notes: '', done: false, position: tail + 1,
+        });
+        const ch = diff(curRows, curData);
+        await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(ch),
+          JSON.stringify({ type: 'manual', actions: [{ id: ch[0].id, expected: null, action: 'create' }] }),
+        ]);
+      } else if (scenario === 'budgetChange') {
+        const p = curData.plans.find(item => item.week === targetWeek);
+        p.manual = [p.budget.allocatable - 10, 10, 0];
+        p.revision += 1;
+        await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(diff(curRows, curData)), JSON.stringify({ type: 'business' }),
+        ]);
+      } else if (scenario === 'examAdd') {
+        curData.exams.push(sharedExam('school-0', shiftDay(targetWeek, 10), { id: 'exam-' + randomUUID().slice(0, 6) }));
+        await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(diff(curRows, curData)), JSON.stringify({ type: 'business' }),
+        ]);
+      } else if (scenario === 'sessionOverload') {
+        await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+          [userA, new Date(sundayAt + 12 * 3_600_000).toISOString()]);
+        curData.sessions.push(record('overload-sess', 'school-0', 360, targetWeek));
+        await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(diff(curRows, curData)), JSON.stringify({ type: 'business' }),
+        ]);
+      }
+      await assert.rejects(
+        cmdRpc(userA, randomUUID(), { type: 'apply', proposalId: pid, expectedVersion: 1 }),
+        { code: '40001' },
+        `expected 40001 conflict for ${scenario}`,
+      );
+    }
+  } finally {
+    await fixture.db.close();
+  }
+});
+
+test('Sunday 21:00 -> Monday 08:00 cross-week approval, 3/5 early rollover history, organize-then-reorder, safe undo voided denominators, and write pause', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { sundayAt, sundayLate, mondayMorning, pastWeek, currentWeek, targetWeek } = computeFutureFixtureWeeks();
+    const { data, term } = academic();
+    term.from = shiftDay(currentWeek, -35);
+    term.through = shiftDay(currentWeek, 49);
+    // 5 tasks in currentWeek for school-0: 3 done, 2 incomplete; plus tasks in school-1 for full 6-op undo test.
+    data.prepTasks = [
+      { id: 'w-done-1', courseId: 'school-0', termId: term.id, week: currentWeek, title: '本周完成 1', notes: '', done: true, position: 0 },
+      { id: 'w-done-2', courseId: 'school-0', termId: term.id, week: currentWeek, title: '本周完成 2', notes: '', done: true, position: 1 },
+      { id: 'w-done-3', courseId: 'school-0', termId: term.id, week: currentWeek, title: '本周完成 3', notes: '', done: true, position: 2 },
+      { id: 'w-open-4', courseId: 'school-0', termId: term.id, week: currentWeek, title: '待结转 4', notes: '含链接 https://example.test/keep-raw', done: false, position: 3 },
+      { id: 'w-open-5', courseId: 'school-0', termId: term.id, week: currentWeek, title: '待结转 5', notes: '', done: false, position: 4 },
+      // Duplicate colliding positions in school-1 targetWeek to verify organize -> re-read -> reorder!
+      { id: 'c1-done', courseId: 'school-1', termId: term.id, week: targetWeek, title: '英语已完成占槽', notes: '', done: true, position: 1 },
+      { id: 'c1-collide', courseId: 'school-1', termId: term.id, week: targetWeek, title: '英语位置冲突项', notes: '', done: false, position: 1 },
+      { id: 'c1-other', courseId: 'school-1', termId: term.id, week: targetWeek, title: '英语常规项', notes: '', done: false, position: 2 },
+      { id: 'c1-merge-src', courseId: 'school-1', termId: term.id, week: pastWeek, title: '英语旧重复项', notes: '', done: false, position: 0 },
+      { id: 'c1-archive', courseId: 'school-1', termId: term.id, week: pastWeek, title: '英语过时项', notes: '', done: false, position: 1 },
+    ];
+
+    const test4Estimates = { 'w-open-4': 40, 'w-open-5': 50, 'c1-collide': 30, 'c1-other': 45 };
+    // User A tests Sunday 21:30 early approval (3/5 preserved); User B tests Sunday 21:00 save -> Monday 08:00 cross-week approval + full 6-op undo!
+    for (const u of [userA, userB]) {
+      await fixture.commit(u, randomUUID(), diff([], data));
+      await fixture.db.query('select desk_private.enable_rolling_prep($1)', [u]);
+      const r0 = await fixture.snapshot(u);
+      const d0 = materialize(r0);
+      for (const [tid, mins] of Object.entries(test4Estimates)) {
+        d0.prepTasks.find(t => t.id === tid).estimateMinutes = mins;
+      }
+      const estChanges = diff(r0, d0);
+      await fixture.as(u, 'select public.desk_commit_v2($1,$2,$3)', [
+        randomUUID(),
+        JSON.stringify(estChanges),
+        JSON.stringify({ type: 'manual', actions: estChanges.map(c => ({ id: c.id, expected: c.expected, action: 'edit' })) }),
+      ]);
+      await fixture.db.query('update desk_private.prep_coverage set started_at=$2, initial_week=$3, last_accepted_at=$4 where user_id=$1',
+        [u, new Date(sundayAt - 5 * 86_400_000).toISOString(), currentWeek, new Date(sundayAt).toISOString()]);
+      await fixture.db.query('update desk_private.prep_events set accepted_at=$2 where user_id=$1',
+        [u, new Date(sundayAt - 5 * 86_400_000).toISOString()]);
+    }
+
+    const readDot = async (u, bind = false) =>
+      (await fixture.as(u, 'select public.desk_dot_read($1,$2,$3) as r', [term.id, targetWeek, bind])).rows[0].r;
+    const cmdRpc = async (u, opId, cmd) =>
+      (await fixture.as(u, 'select public.desk_dot_command($1,$2::jsonb) as r', [opId, JSON.stringify(cmd)])).rows[0].r;
+
+    // 1. User A: Sunday 21:00 snapshot, Sunday 21:30 early approval of moving 2 incomplete tasks to targetWeek.
+    const snapA = await readDot(userA, true);
+    const propA = randomUUID();
+    await cmdRpc(userA, randomUUID(), {
+      type: 'save',
+      proposalJson: JSON.stringify(baseEnvelope([
+        { action: 'reschedule', taskId: 'w-open-4', targetWeek, reason: '周日晚提前结转 4' },
+        { action: 'reschedule', taskId: 'w-open-5', targetWeek, reason: '周日晚提前结转 5' },
+      ], { proposalId: propA, termId: term.id, targetWeek, snapshotId: snapA.snapshotId })),
+    });
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+      [userA, new Date(sundayLate).toISOString()]);
+    const appliedA = await cmdRpc(userA, randomUUID(), { type: 'apply', proposalId: propA, expectedVersion: 1 });
+    assert.equal(appliedA.status, 'applied');
+    assert.equal(appliedA.crossWeek, false);
+    // Raw URL in task notes was NOT overwritten with redacted placeholder in desk_entities!
+    const rawAfterA = materialize(await fixture.snapshot(userA));
+    assert.equal(rawAfterA.prepTasks.find(t => t.id === 'w-open-4').notes, '含链接 https://example.test/keep-raw');
+
+    // Advance User A to Monday 08:00: closed week W history MUST be 3/5 (moved: 2), NEVER 3/3!
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+      [userA, new Date(mondayMorning).toISOString()]);
+    const mondayObsA = await readDot(userA, false);
+    assert.equal(mondayObsA.week, targetWeek);
+    const weekWStatsA = mondayObsA.historyStats.find(w => w.week === currentWeek).courses.find(c => c.courseId === 'school-0');
+    assert.deepEqual(weekWStatsA, { courseId: 'school-0', total: 5, done: 3, moved: 2, archived: 0, merged: 0 });
+
+    // 2. User B: Reorder on colliding group fails first -> Prep organizePositions fixes collision -> Sunday 21:00 save -> Monday 08:00 cross-week approve -> Safe Undo!
+    const snapB0 = await readDot(userB, true);
+    await assert.rejects(
+      cmdRpc(userB, randomUUID(), {
+        type: 'save',
+        proposalJson: JSON.stringify(baseEnvelope([
+          { action: 'reorder', courseId: 'school-1', week: targetWeek, taskIds: ['c1-other', 'c1-collide'], reason: '尝试重排冲突组' },
+        ], { proposalId: randomUUID(), termId: term.id, targetWeek, snapshotId: snapB0.snapshotId })),
+      }),
+      /c1-collide.*c1-done|整理本周排序/,
+    );
+
+    // Organize school-1 targetWeek via Phase 1 organizedPositions (c1-done stays at position 1; c1-collide->0, c1-other->2).
+    const rowsB0 = await fixture.snapshot(userB);
+    const dataB0 = materialize(rowsB0);
+    const groupB = dataB0.prepTasks.filter(t => t.termId === term.id && t.courseId === 'school-1' && t.week === targetWeek);
+    const org = organizedPositions(groupB);
+    assert.deepEqual(org, [{ id: 'c1-collide', position: 0 }, { id: 'c1-other', position: 2 }]);
+    const membersB = Object.fromEntries(rowsB0.filter(r => r.kind === 'prepTasks' && !r.deleted &&
+      r.payload.courseId === 'school-1' && r.payload.week === targetWeek).map(r => [r.id, r.version]));
+    for (const item of org) groupB.find(t => t.id === item.id).position = item.position;
+    const orgChanges = diff(rowsB0, dataB0);
+    await fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(orgChanges),
+      JSON.stringify({ type: 'manual', actions: orgChanges.map(c => ({ id: c.id, expected: c.expected, action: 'reorder', members: membersB })) }),
+    ]);
+
+    // Take fresh Sunday 21:00 planning snapshot on User B and save 6-operation proposal.
+    const snapB = await readDot(userB, true);
+    const newTaskId = randomUUID();
+    const propB = randomUUID();
+    const full6Json = JSON.stringify(baseEnvelope([
+      { action: 'reschedule', taskId: 'w-open-4', targetWeek, reason: '结转高数任务 4' },
+      { action: 'create', taskId: newTaskId, courseId: 'school-1', week: targetWeek, title: '英语闭卷阅读新测', estimateMinutes: 35, reason: '新增独立闭卷验收' },
+      { action: 'edit', taskId: 'c1-other', fields: { title: '英语精读修订', notes: '补充计时要求', estimateMinutes: null }, reason: '修订标题并清空旧估时' },
+      { action: 'merge', taskId: 'c1-merge-src', targetTaskId: 'c1-collide', reason: '合并重复训练' },
+      { action: 'archive', taskId: 'c1-archive', reason: '归档低优练习' },
+      { action: 'reorder', courseId: 'school-1', week: targetWeek, taskIds: [newTaskId, 'c1-other', 'c1-collide'], reason: '闭卷验收优先' },
+    ], { proposalId: propB, termId: term.id, targetWeek, snapshotId: snapB.snapshotId }));
+
+    await cmdRpc(userB, randomUUID(), { type: 'save', proposalJson: full6Json });
+    const preApplySnapshotRows = await fixture.snapshot(userB);
+
+    // Advance clock to Monday 08:00 (W+1) with NO intervening business edits -> cross-week apply SUCCEEDS!
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+      [userB, new Date(mondayMorning).toISOString()]);
+    const applyOpId = randomUUID();
+    const appliedB = await cmdRpc(userB, applyOpId, { type: 'apply', proposalId: propB, expectedVersion: 1 });
+    assert.equal(appliedB.status, 'applied');
+    assert.equal(appliedB.crossWeek, true);
+    // Receipt lookup & idempotent replay of same applyOpId work cleanly.
+    const receiptLookup = (await fixture.as(userB, 'select public.desk_dot_receipt($1) as r', [applyOpId])).rows[0].r;
+    assert.equal(receiptLookup.found, true);
+    assert.deepEqual(receiptLookup.result, appliedB);
+    assert.deepEqual(await cmdRpc(userB, applyOpId, { type: 'apply', proposalId: propB, expectedVersion: 1 }), appliedB);
+
+    // Verify completed item c1-done stayed at position 1 while movable slots [0, 2, 3] went to [newTaskId, c1-other, c1-collide].
+    const afterApplyData = materialize(await fixture.snapshot(userB));
+    assert.equal(afterApplyData.prepTasks.find(t => t.id === 'c1-done').position, 1);
+    assert.deepEqual(
+      [newTaskId, 'c1-other', 'c1-collide'].map(id => afterApplyData.prepTasks.find(t => t.id === id).position),
+      [0, 2, 3],
+    );
+
+    // Undo preview shows reverse-order items and canUndo=true.
+    const undoPrev = (await fixture.as(userB, 'select public.desk_dot_undo_preview($1) as r', [propB])).rows[0].r;
+    assert.equal(undoPrev.canUndo, true);
+    assert.equal(undoPrev.items.length, 6);
+
+    // Execute compensating Undo!
+    const undoOpId = randomUUID();
+    const undoneB = await cmdRpc(userB, undoOpId, {
+      type: 'undo', proposalId: propB, expectedVersion: 2, reason: '演练整批补偿撤销',
+    });
+    assert.equal(undoneB.status, 'undone');
+    assert.deepEqual(undoneB.voidedTaskIds, [newTaskId]);
+    // Repeat undo with different operation_id is rejected; same operation_id returns original receipt.
+    await assert.rejects(
+      cmdRpc(userB, randomUUID(), { type: 'undo', proposalId: propB, expectedVersion: 2, reason: '重复撤销' }),
+      { code: '40001' },
+    );
+    assert.deepEqual(
+      await cmdRpc(userB, undoOpId, { type: 'undo', proposalId: propB, expectedVersion: 2, reason: '演练整批补偿撤销' }),
+      undoneB,
+    );
+
+    // Verify every pre-existing task returned to its exact pre-apply semantic state, while newTaskId is voided (not deleted, not archived)!
+    const normalizeTask = t => ({
+      ...t,
+      disposition: t.disposition ?? 'active',
+      originalWeek: t.originalWeek ?? t.week,
+      originBasis: t.originBasis ?? 'observed',
+    });
+    const afterUndoData = materialize(await fixture.snapshot(userB));
+    const preApplyData = materialize(preApplySnapshotRows);
+    assert.deepEqual(
+      afterUndoData.prepTasks.filter(t => t.id !== newTaskId).map(normalizeTask),
+      preApplyData.prepTasks.map(normalizeTask),
+    );
+    const voidedTask = afterUndoData.prepTasks.find(t => t.id === newTaskId);
+    assert.equal(voidedTask.disposition, 'voided');
+    assert.equal(voidedTask.done, false);
+
+    // Verify voided task is excluded from backlog pool, execution/original/route denominators, and ordinary archived count,
+    // while closed prior week (currentWeek) remains unchanged!
+    assert.equal(backlogTasks(afterUndoData.prepTasks, { termId: term.id, courseId: 'school-1' }, shiftDay(targetWeek, 7)).some(t => t.id === newTaskId), false);
+    const dotAfterUndo = await readDot(userB, false);
+    const school1TargetExec = dotAfterUndo.historyStats.find(w => w.week === targetWeek).courses.find(c => c.courseId === 'school-1');
+    // Only 3 active tasks in school-1 targetWeek (c1-done, c1-collide, c1-other); voided newTaskId is excluded!
+    assert.deepEqual(school1TargetExec, { courseId: 'school-1', total: 3, done: 1, moved: 0, archived: 0, merged: 0 });
+    const historyEvents = (await fixture.db.query(
+      "select seq, item_index as \"itemIndex\", extract(epoch from accepted_at)*1000 as \"acceptedAt\", action, before_state as before, after_state as after from desk_private.prep_events where user_id=$1 and course_id='school-1' order by seq, item_index",
+      [userB],
+    )).rows;
+    const initWk = initialPlanningWeek(sundayAt - 5 * 86_400_000, 'Asia/Shanghai');
+    const wkTarget = planningWeekAt(initWk, mondayMorning, []);
+    const coverage = {
+      startedAt: sundayAt - 5 * 86_400_000,
+      baseline: historyEvents.filter(e => e.action === 'baseline').map(e => e.after),
+    };
+    const nonBase = historyEvents.filter(e => e.action !== 'baseline');
+    const closedPrior = historyForWeek({ termId: term.id, courseId: 'school-1' }, initWk, mondayMorning + 1000, coverage, nonBase);
+    const currentRoute = historyForWeek({ termId: term.id, courseId: 'school-1' }, wkTarget, mondayMorning + 1000, coverage, nonBase);
+    assert.equal(closedPrior.stats.route.total, 5);
+    assert.equal(currentRoute.stats.route.total, 5); // 5 baseline tasks, 0 voided tasks counted, 0 archived!
+    assert.equal(currentRoute.stats.route.archived, 0);
+    assert.equal(currentRoute.stats.route.merged, 0);
+
+    // 3. Unsafe Undo rejections: post-apply completion, post-apply group insert, and incoming merge into batch-created task!
+    for (const unsafeCase of ['completed', 'groupInserted', 'incomingMerge']) {
+      const s = await readDot(userB, true);
+      const pid = randomUUID();
+      const cid = randomUUID();
+      await cmdRpc(userB, randomUUID(), {
+        type: 'save',
+        proposalJson: JSON.stringify(baseEnvelope([
+          { action: 'create', taskId: cid, courseId: 'school-1', week: targetWeek, title: '测试不安全撤销', reason: '新建' },
+        ], { proposalId: pid, termId: term.id, targetWeek, snapshotId: s.snapshotId })),
+      });
+      await cmdRpc(userB, randomUUID(), { type: 'apply', proposalId: pid, expectedVersion: 1 });
+
+      const r0 = await fixture.snapshot(userB);
+      const d0 = materialize(r0);
+      let expectedConflictId = cid;
+      if (unsafeCase === 'completed') {
+        d0.prepTasks.find(t => t.id === cid).done = true;
+        const ch = diff(r0, d0);
+        await fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(ch),
+          JSON.stringify({ type: 'manual', actions: [{ id: cid, expected: ch[0].expected, action: 'complete' }] }),
+        ]);
+      } else if (unsafeCase === 'groupInserted') {
+        expectedConflictId = 'extra-' + randomUUID().slice(0, 8);
+        const tail = Math.max(-1, ...d0.prepTasks
+          .filter(t => t.termId === term.id && t.courseId === 'school-1' && t.week === targetWeek && (t.disposition ?? 'active') === 'active')
+          .map(t => t.position));
+        d0.prepTasks.push({ id: expectedConflictId, courseId: 'school-1', termId: term.id, week: targetWeek, title: '后续新增', notes: '', done: false, position: tail + 1 });
+        const ch = diff(r0, d0);
+        await fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(ch),
+          JSON.stringify({ type: 'manual', actions: [{ id: expectedConflictId, expected: null, action: 'create' }] }),
+        ]);
+      } else if (unsafeCase === 'incomingMerge') {
+        expectedConflictId = 'c1-merge-src';
+        const srcTask = d0.prepTasks.find(t => t.id === expectedConflictId);
+        const targetVer = r0.find(r => r.kind === 'prepTasks' && r.id === cid).version;
+        srcTask.disposition = 'merged';
+        srcTask.reason = '后续合并指向新建项';
+        srcTask.mergedInto = cid;
+        const ch = diff(r0, d0);
+        await fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
+          randomUUID(), JSON.stringify(ch),
+          JSON.stringify({ type: 'manual', actions: [{ id: expectedConflictId, expected: ch[0].expected, action: 'merge', reason: srcTask.reason, targetExpected: targetVer }] }),
+        ]);
+      }
+
+      const rowsBeforeUndo = await fixture.snapshot(userB);
+      const up = (await fixture.as(userB, 'select public.desk_dot_undo_preview($1) as r', [pid])).rows[0].r;
+      assert.equal(up.canUndo, false);
+      assert.ok(up.conflicts.some(c => c.taskId === expectedConflictId), `expected conflict ID ${expectedConflictId} for ${unsafeCase}`);
+      await assert.rejects(
+        cmdRpc(userB, randomUUID(), { type: 'undo', proposalId: pid, expectedVersion: 2, reason: '不安全撤销' }),
+        { code: '40001' },
+      );
+      assert.deepEqual(await fixture.snapshot(userB), rowsBeforeUndo);
+      // Clean up incoming merge if needed for next iteration
+      if (unsafeCase === 'incomingMerge') break;
+    }
+
+    // 4. Write pause gate: pausing Dot proposals blocks new Dot writes (55000), preserves existing receipt replay,
+    // keeps Dot reads working, and does NOT block pure Study session/timer writes!
+    await fixture.db.query('select desk_private.set_dot_proposal_writes($1,false)', [userB]);
+    assert.equal((await readDot(userB, false)).dotWritesEnabled, false);
+    await assert.rejects(
+      cmdRpc(userB, randomUUID(), { type: 'reject', proposalId: propB, expectedVersion: 3, reason: '暂停期写入' }),
+      { code: '55000', detail: 'DOT_PROPOSALS_PAUSED' },
+    );
+    // Replaying an already committed Dot operation_id still returns original receipt!
+    assert.deepEqual(await cmdRpc(userB, applyOpId, { type: 'apply', proposalId: propB, expectedVersion: 1 }), appliedB);
+    // Pure Study session write still succeeds while Dot proposals are paused!
+    const studyRows = await fixture.snapshot(userB);
+    const studyData = materialize(studyRows);
+    studyData.sessions.push(record('paused-study-ok', 'school-0', 25, targetWeek));
+    await fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(diff(studyRows, studyData)), JSON.stringify({ type: 'business' }),
+    ]);
+    assert.ok(materialize(await fixture.snapshot(userB)).sessions.some(s => s.id === 'paused-study-ok'));
+  } finally {
+    await fixture.db.close();
+  }
+});
