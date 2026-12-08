@@ -476,11 +476,15 @@ try {
 
   // PG-3 sibling edit in colliding group apply/undo + colliding reorder still rejected
   const pgMonObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  await a.query('commit');
+  await begin(a, reviewUser);
   await assert.rejects(a.query('select public.desk_dot_preview($1)', [JSON.stringify({
     schemaVersion: 1, proposalId: randomUUID(), termId: reviewFixture.term.id, targetWeek: pgTargetWeek,
     snapshotId: pgMonObs.snapshotId, summary: '碰撞组重排应拒绝',
     operations: [{ action: 'reorder', courseId: 'school-1', week: pgTargetWeek, taskIds: ['c1-other', 'c1-collide'], reason: '碰撞重排' }],
   })]), { code: '22023' });
+  await a.query('rollback');
+  await begin(a, reviewUser);
   const pg3Apply = await save(a, pgMonObs, [edit('c1-other', 'PG-3兄弟项编辑')]);
   const pg3Applied = await command(a, randomUUID(), pg3Apply);
   assert.equal(pg3Applied.status, 'applied');
