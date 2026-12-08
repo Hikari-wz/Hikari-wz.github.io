@@ -2382,6 +2382,26 @@ grant execute on function desk_private.desk_dot_preview(text) to authenticated;
 
 -- Dedicated closed-union Dot command entrypoint (save / reject / apply / undo).
 -- Never accepts raw entity changes.
+-- Review and approval must evaluate the same week and course conclusions.
+create function desk_private.dot_load_conflicts(saved jsonb, live jsonb, current_week date)
+returns jsonb language sql immutable set search_path = '' as $$
+  with weeks as (
+    select w, (select x from jsonb_array_elements(saved->'load') x where x->>'week'=w->>'week') as prior
+    from jsonb_array_elements(live->'load') w where (w->>'week')::date >= current_week
+  ), metrics as (
+    select 'study.weeks.' || (w->>'week') || '.budget' as path, w as metric, prior from weeks
+    union all
+    select 'study.weeks.' || (w->>'week') || '.' || (c->>'courseId'), c,
+      (select x from jsonb_array_elements(prior->'courses') x where x->>'courseId'=c->>'courseId')
+    from weeks cross join lateral jsonb_array_elements(w->'courses') c
+    where saved->'affectedCourseIds' ? (c->>'courseId')
+  )
+  select coalesce(jsonb_agg(jsonb_build_object('path',path,'reason','负荷结论已改变，请重新预览。') order by path),'[]'::jsonb)
+  from metrics where prior is null or metric->>'status' is distinct from prior->>'status'
+    or (metric->>'status'='over_budget' and metric->'excessMinutes' is distinct from prior->'excessMinutes')
+$$;
+revoke all on function desk_private.dot_load_conflicts(jsonb,jsonb,date) from public, anon, authenticated;
+
 create function desk_private.desk_dot_command(operation_id uuid, command jsonb) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -2412,12 +2432,6 @@ declare
   v_members jsonb;
   v_tid text;
   v_ver bigint;
-  v_saved_load jsonb;
-  v_live_load jsonb;
-  v_saved_wk jsonb;
-  v_live_wk jsonb;
-  v_saved_c jsonb;
-  v_live_c jsonb;
   v_undo jsonb;
   v_voided_ids jsonb := '[]'::jsonb;
   v_result jsonb;
@@ -2439,7 +2453,8 @@ begin
         raise exception 'Invalid Dot save command fields' using errcode = '22023';
       end if;
       v_request := desk_private.dot_parse_proposal(command->>'proposalJson');
-      v_receipt_cmd := jsonb_build_object('protocol', 'dot_v1', 'type', 'save', 'request', v_request);
+      v_receipt_cmd := jsonb_build_object('protocol', 'dot_v1', 'type', 'save', 'request', v_request)
+        || (command - array['type','proposalJson']);
 
     when 'reject' then
       if command - array['type','proposalId','expectedVersion','reason'] <> '{}'::jsonb
@@ -2656,38 +2671,11 @@ begin
         using errcode = '40001', detail = 'DOT_EFFECT_DRIFT';
     end if;
 
-    -- Verify load feasibility conclusions did not degrade on weeks >= current week.
-    v_saved_load := coalesce(v_prop.preview->'load', '[]'::jsonb);
-    v_live_load := coalesce(v_sim#>'{preview,load}', '[]'::jsonb);
-    for v_live_wk in select value from jsonb_array_elements(v_live_load) loop
-      if (v_live_wk->>'week')::date < v_wk.week then continue; end if;
-      select s into v_saved_wk from jsonb_array_elements(v_saved_load) s
-        where s->>'week' = v_live_wk->>'week';
-      if v_saved_wk is null
-        or (v_saved_wk->>'status' = 'within_budget' and v_live_wk->>'status' <> 'within_budget')
-        or (v_saved_wk->>'status' = 'over_budget' and v_live_wk->>'status' = 'unverified')
-        or (v_saved_wk->>'status' = 'over_budget' and v_live_wk->>'status' = 'over_budget'
-          and (v_live_wk->>'excessMinutes')::int > (v_saved_wk->>'excessMinutes')::int) then
-        raise exception '周次 % 的剩余可用预算负荷结论已改变，请刷新并新建提案。', v_live_wk->>'week'
-          using errcode = '40001', detail = format('study.weeks.%s.budget', v_live_wk->>'week');
-      end if;
-      for v_live_c in select value from jsonb_array_elements(coalesce(v_live_wk->'courses', '[]'::jsonb)) loop
-        if not ((v_prop.preview->'affectedCourseIds') @> jsonb_build_array(v_live_c->>'courseId')) then
-          continue;
-        end if;
-        select c into v_saved_c from jsonb_array_elements(coalesce(v_saved_wk->'courses', '[]'::jsonb)) c
-          where c->>'courseId' = v_live_c->>'courseId';
-        if v_saved_c is null
-          or (v_saved_c->>'status' = 'within_budget' and v_live_c->>'status' <> 'within_budget')
-          or (v_saved_c->>'status' = 'over_budget' and v_live_c->>'status' = 'unverified')
-          or (v_saved_c->>'status' = 'over_budget' and v_live_c->>'status' = 'over_budget'
-            and (v_live_c->>'excessMinutes')::int > (v_saved_c->>'excessMinutes')::int) then
-          raise exception '周次 % 课程 % 的学科剩余分配负荷结论已改变，请刷新并新建提案。',
-            v_live_wk->>'week', v_live_c->>'courseId'
-            using errcode = '40001', detail = format('study.weeks.%s.%s', v_live_wk->>'week', v_live_c->>'courseId');
-        end if;
-      end loop;
-    end loop;
+    v_conflicts := desk_private.dot_load_conflicts(v_prop.preview, v_sim->'preview', v_wk.week);
+    if jsonb_array_length(v_conflicts) > 0 then
+      raise exception '规划负荷结论已改变（%），请刷新并新建提案。', v_conflicts#>>'{0,path}'
+        using errcode = '40001', detail = v_conflicts::text;
+    end if;
 
     perform desk_private.desk_commit_core(operation_id, v_sim->'changes');
 
@@ -3012,10 +3000,6 @@ declare
   v_wk record;
   v_conflicts jsonb := '[]'::jsonb;
   v_sim jsonb;
-  v_saved_load jsonb;
-  v_live_load jsonb;
-  v_saved_wk jsonb;
-  v_live_wk jsonb;
   v_live_recorded jsonb := '{}'::jsonb;
   v_current_versions jsonb := '{}'::jsonb;
   v_latest_applied uuid;
@@ -3083,22 +3067,7 @@ begin
           v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
             'path', '$.operations', 'reason', '当前重算业务结果与已保存预览不一致。'));
         else
-          v_saved_load := coalesce(v_prop.preview->'load', '[]'::jsonb);
-          v_live_load := coalesce(v_sim#>'{preview,load}', '[]'::jsonb);
-          for v_live_wk in select value from jsonb_array_elements(v_live_load) loop
-            if (v_live_wk->>'week')::date < v_wk.week then continue; end if;
-            select s into v_saved_wk from jsonb_array_elements(v_saved_load) s
-              where s->>'week' = v_live_wk->>'week';
-            if v_saved_wk is null
-              or (v_saved_wk->>'status' = 'within_budget' and v_live_wk->>'status' <> 'within_budget')
-              or (v_saved_wk->>'status' = 'over_budget' and v_live_wk->>'status' = 'unverified')
-              or (v_saved_wk->>'status' = 'over_budget' and v_live_wk->>'status' = 'over_budget'
-                and (v_live_wk->>'excessMinutes')::int > (v_saved_wk->>'excessMinutes')::int) then
-              v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-                'path', format('study.weeks.%s.budget', v_live_wk->>'week'),
-                'reason', format('周次 %s 的剩余可用负荷结论已因最新学习投入而改变，请重新预览。', v_live_wk->>'week')));
-            end if;
-          end loop;
+          v_conflicts := v_conflicts || desk_private.dot_load_conflicts(v_prop.preview, v_sim->'preview', v_wk.week);
         end if;
       exception when others then
         v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(

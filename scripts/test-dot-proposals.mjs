@@ -477,7 +477,7 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
           .map(t => t.position));
         curData.prepTasks.push({
           id: 'inserted-' + randomUUID().slice(0, 8), courseId: 'school-0', termId: term.id,
-          week: targetWeek, title: '同组并发新增', notes: '', done: false, position: tail + 1,
+          week: targetWeek, title: '同组并发新增', notes: '', done: false, position: tail + 1, estimateMinutes: 15,
         });
         const ch = diff(curRows, curData);
         await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
@@ -503,6 +503,13 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
         await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
           randomUUID(), JSON.stringify(diff(curRows, curData)), JSON.stringify({ type: 'business' }),
         ]);
+      }
+      const review = await detailRpc(userA, pid);
+      assert.equal(review.stale, true, scenario);
+      if (scenario === 'sessionOverload') {
+        const savedLoad = review.preview.load.find(row => row.week === targetWeek);
+        assert.equal(savedLoad.status, 'within_budget');
+        assert.ok(review.liveRecordedSchoolMinutes[targetWeek] > savedLoad.schoolBudget - savedLoad.after.estimatedMinutes);
       }
       await assert.rejects(
         cmdRpc(userA, randomUUID(), { type: 'apply', proposalId: pid, expectedVersion: 1 }),
