@@ -81,17 +81,18 @@ export function dotSnapshot(read: VerifiedRead, selectedTerm: string | null, sel
     subjectId: course.subjectId, label: subjectName(course.subjectId), targetWeight: target[course.subjectId] ?? null,
     goal: course.goal, coverageGoal: course.coverageGoal,
   }));
-  const results = data.academic.results.filter(result => result.termId === termId && result.day <= clock.day).map(result => ({
+  const results = data.academic.results.filter(result =>
+    result.termId === termId && result.day <= clock.day && result.at <= at).map(result => ({
     id: result.id, subjectId: result.subjectId, sessionId: result.sessionId || null, day: result.day,
     at: new Date(result.at).toISOString(), activity: snapshotText(result.activity), metric: result.metric,
     scope: snapshotText(result.scope) || null, condition: result.condition, attempt: result.attempt,
     value: result.value, total: result.total, prompted: result.prompted, difficulty: result.difficulty || null,
-    note: snapshotText(result.note), independent: result.condition === 'independent',
+    note: snapshotText(result.note), independent: result.condition === 'independent' && result.value !== null &&
+      (result.metric === 'score' || result.metric === 'coverage' || result.metric === 'independent'),
   }));
   if (!results.length) mark('academic.results', 'notRecorded');
   for (const course of courses) {
-    if (!results.some(result => result.subjectId === course.subjectId && result.independent &&
-        result.value !== null && (result.metric === 'score' || result.metric === 'coverage' || result.metric === 'independent'))) {
+    if (!results.some(result => result.subjectId === course.subjectId && result.independent)) {
       mark(`academic.courses.${course.subjectId}.independentEvidence`, 'notRecorded');
     }
   }

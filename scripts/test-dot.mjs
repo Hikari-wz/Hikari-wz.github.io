@@ -35,6 +35,10 @@ test('Dot v2 uses one server observation, freezes a term-scoped manifest, and is
       courseId: term.courses[index % 4].subjectId, week: shiftDay(week, (Math.floor(index / 4) - 6) * 7),
       notes: '查看 https://example.test/signed?token=synthetic-private', done: index === 24, position: index,
     }));
+    const rollover = Array.from({ length: 4 }, (_, index) => ({
+      ...data.prepTasks[24], id: 'rollover-' + index, done: index < 2, position: 32 + index,
+    }));
+    data.prepTasks.push(...rollover);
     data.prepMaterials = [{ id: randomUUID(), courseId: 'school-0', termId: term.id,
       name: '合成资料', kind: 'link', url: 'https://example.test/signed?token=synthetic-private' }];
     await fixture.commit(userA, randomUUID(), diff([], data));
@@ -61,8 +65,8 @@ test('Dot v2 uses one server observation, freezes a term-scoped manifest, and is
     assert.equal(dotSnapshot(boundary, null, null, nearMidnight + 600_000).currentWeek, week);
     assert.equal(fast.academic.courses.length, 4);
     assert.equal(fast.study.weeks.length, 8);
-    assert.equal(fast.prep.tasks.length, 32);
-    assert.equal(fast.prep.sundayCandidateIds.length, 3);
+    assert.equal(fast.prep.tasks.length, 36);
+    assert.equal(fast.prep.sundayCandidateIds.length, 5);
     assert.equal(fast.prep.sundayCandidateIds.includes('dot-task-24'), false);
     assert.equal(fast.study.weeks.find(item => item.week === week).actual[0], 27);
     assert.equal(fast.study.weeks.find(item => item.week === shiftDay(week,-7)).available, 0);
@@ -77,7 +81,7 @@ test('Dot v2 uses one server observation, freezes a term-scoped manifest, and is
     assert.equal(draft.prep.execution, null);
 
     const stored = (await fixture.db.query('select manifest from desk_private.dot_snapshots where id=$1', [observation.snapshotId])).rows[0].manifest;
-    assert.equal(stored.taskGroups.flatMap(group => group.task_ids).length, 32);
+    assert.equal(stored.taskGroups.flatMap(group => group.task_ids).length, 36);
     assert.equal(stored.budgetVersions[shiftDay(week, 7)], null);
     const rows = await fixture.snapshot(userA);
     const updated = materialize(rows);
@@ -87,6 +91,24 @@ test('Dot v2 uses one server observation, freezes a term-scoped manifest, and is
       [randomUUID(), JSON.stringify(changes), JSON.stringify({ type: 'manual', actions: [
         { id: changes[0].id, expected: changes[0].expected, action: 'edit' },
       ] })]);
+    const scheduledRows = await fixture.snapshot(userA);
+    const rescheduled = materialize(scheduledRows);
+    const destination = shiftDay(week, 7);
+    let position = rescheduled.prepTasks.find(task => task.id === 'dot-task-28').position;
+    for (const task of rescheduled.prepTasks.filter(task => task.id === 'rollover-2' || task.id === 'rollover-3')) {
+      task.week = destination;
+      task.position = ++position;
+    }
+    const moves = diff(scheduledRows, rescheduled);
+    await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)',
+      [randomUUID(), JSON.stringify(moves), JSON.stringify({ type: 'manual', actions: moves.map(row =>
+        ({ id: row.id, expected: row.expected, action: 'reschedule', reason: '合成提前结转' })) })]);
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+      [userA, new Date(serverAt + 12 * 3_600_000).toISOString()]);
+    const nextWeek = await read(userA);
+    assert.equal(nextWeek.week, shiftDay(week, 7));
+    assert.deepEqual(nextWeek.historyStats.find(row => row.week === week).courses.find(row => row.courseId === 'school-0'),
+      { courseId: 'school-0', total: 5, done: 3, moved: 2, archived: 0, merged: 0 });
     assert.equal((await read(userA)).snapshotId, null);
     assert.equal((await binding(userA,observation.snapshotId)).snapshotId, observation.snapshotId);
     assert.deepEqual((await fixture.db.query('select manifest from desk_private.dot_snapshots where id=$1', [observation.snapshotId])).rows[0].manifest, stored);

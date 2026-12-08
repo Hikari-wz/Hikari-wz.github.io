@@ -149,6 +149,10 @@ async function mount(root: HTMLElement) {
       details('待补学池（' + prep.backlogIds.length + '）', taskRows(prep.backlogIds)),
       details('完整备考路线（' + prep.tasks.length + '）', taskRows(prep.tasks.map(task => task.id))));
     if (prep.sundayPlanningWindow) host.append(element('h3', '周日规划候选'), taskRows(prep.sundayCandidateIds));
+    if (snapshot.targetWeek !== snapshot.currentWeek) {
+      host.append(element('h3', '目标周已安排任务'),
+        taskRows(prep.tasks.filter(task => task.week === snapshot.targetWeek && task.disposition === 'active').map(task => task.id)));
+    }
     const studyRows = study.weeks.map(week => [week.week, week.phase, week.available, week.reserve, week.allocatable,
       week.targets?.join(' / ') ?? null, week.actual.join(' / '), week.remainingAvailable, week.schoolRemaining]);
     host.append(element('h3', '学习投入与预算'), element('p', '时间以分钟计。三轨顺序为校内、自主、项目。'),

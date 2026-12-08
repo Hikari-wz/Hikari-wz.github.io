@@ -256,6 +256,25 @@ try {
   assert.deepEqual(await scaleBytes(), snapshot);
   console.log('Dot default response: %d JSON bytes / %s ms with 500 tasks and 5,000 events. Full history: %d events in fixed pages.',
     Buffer.byteLength(JSON.stringify(dot)),dotMs.toFixed(1),historyCount);
+  await observer.query(`
+    insert into public.desk_entities(user_id,kind,id,payload,ordinal,version,deleted)
+    select e.user_id,e.kind,'oversize-task-'||i,
+      jsonb_set(e.payload,'{id}',to_jsonb('oversize-task-'||i)),e.ordinal,1,false
+    from generate_series(1,6300) i
+    join public.desk_entities e on e.user_id=$1 and e.kind='prepTasks' and e.id='size-task-0'
+  `, [userB]);
+  await begin(b, userB);
+  const { overflow } = (await b.query('select public.desk_dot_read(null,null,true) as overflow')).rows[0];
+  assert.equal(overflow.tooLarge,true);
+  assert.equal(overflow.rows,undefined);
+  assert.equal(overflow.snapshotId,undefined);
+  const { page } = (await b.query('select public.desk_dot_history($1,$2,0,0) as page',
+    [overflow.termId,overflow.upper])).rows[0];
+  assert.equal(page.events.length,100);
+  await b.query('commit');
+  assert.equal((await observer.query('select count(*)::int as count from desk_private.dot_snapshots where user_id=$1',
+    [userB])).rows[0].count,1);
+  console.log('Dot snapshot over 64 MiB returned capacity status without a new binding. Fixed-bound history remained readable.');
 } finally {
   await Promise.allSettled(clients.map(client => client.end()));
   if (created) await admin.query('drop database ' + name);

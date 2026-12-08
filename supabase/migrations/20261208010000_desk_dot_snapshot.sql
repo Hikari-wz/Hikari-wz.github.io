@@ -94,6 +94,7 @@ declare
   rows jsonb;
   version_index jsonb;
   materials jsonb;
+  response jsonb;
   baseline uuid;
   expiry timestamptz;
   i integer;
@@ -107,7 +108,7 @@ begin
   current_week := (status->>'week')::date;
   target := coalesce(target_week,current_week+7);
   if not bind and target<current_week and extract(isodow from target)=1 then target := current_week+7; end if;
-  if bind is null or extract(isodow from target)<>1 or target<current_week or target>current_week+364 then
+  if bind is null or extract(isodow from target)<>1 or target<current_week then
     raise exception 'Invalid Dot planning week' using errcode='22023';
   end if;
   if term_id is null then
@@ -179,6 +180,11 @@ begin
       and e.accepted_at>=(span->>'start')::timestamptz and e.accepted_at<(span->>'end')::timestamptz and e.accepted_at<=observed and e.action<>'baseline'
     group by 1,2
   ) change_summary;
+  response := status||jsonb_build_object('termId',selected,'targetWeek',target,'windowStart',earliest,
+    'rows',rows,'versions',version_index,'materials',materials,'historyStats',stats,'historySummary',summaries);
+  if octet_length(response::text)+128>64*1024*1024 then
+    return status||jsonb_build_object('tooLarge',true,'termId',selected);
+  end if;
 
   if bind then
     expiry := observed+interval '168 hours';
@@ -201,9 +207,7 @@ begin
         from (select generate_series(earliest::timestamp,(current_week+7)::timestamp,interval '7 days') as week_day union select target::timestamp) weeks)))
     returning id into baseline;
   end if;
-  return status||jsonb_build_object('termId',selected,'targetWeek',target,'windowStart',earliest,
-    'rows',rows,'versions',version_index,'materials',materials,'historyStats',stats,'historySummary',summaries,
-    'snapshotId',baseline,'expiresAt',expiry);
+  return response||jsonb_build_object('snapshotId',baseline,'expiresAt',expiry);
 end;
 $$;
 
