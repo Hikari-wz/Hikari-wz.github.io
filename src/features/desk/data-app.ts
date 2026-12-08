@@ -5,8 +5,10 @@ import { prepareDesk } from './ui.ts';
 import { legacyRaw, mergePreview, type Preview } from './migration.ts';
 import { importBackup, backupLimit } from '../study/storage.ts';
 import { materialize, keyOf, type Entity } from './entities.ts';
-import { openCloudRepository, discardPending, pendingBackup, projected, type SyncState } from './repository.ts';
+import { openCloudRepository, discardPending, commandBackup, outboxBackup, pendingBackup, projected, type SyncState } from './repository.ts';
 import type { DeskData } from '../academic/model.ts';
+import type { Session, Timer } from '../study/model.ts';
+import type { Cache } from './cache.ts';
 
 const root = document.querySelector<HTMLElement>('#desk-data')!;
 const content = root.querySelector<HTMLElement>('[data-content]')!;
@@ -60,12 +62,17 @@ if (!cloudEnabled) {
     let deleted = new Set<string>();
     let choices: Record<string, 'cloud' | 'source' | 'both'> = {};
     let preview: Preview;
+    let rolling = false;
+    const recovery = document.createElement('div');
+    recovery.className = 'study-actions';
     const area = root.querySelector<HTMLElement>('[data-preview]')!;
     const sourceInput = root.querySelector<HTMLInputElement>('[data-source]')!;
 
     async function fresh() {
       const cache = await pendingBackup();
-      if (cache.pending.length) throw new Error('请先同步或处理当前待同步操作，再预览迁移。');
+      const commands = await commandBackup();
+      if (cache.pending.length || commands.pending.length) throw new Error('请先同步或处理当前待同步操作，再预览迁移。');
+      rolling = await repository.prepProtocol() === 2;
       const { data, error } = await client().rpc('desk_snapshot');
       if (error) throw error;
       const rows = data as Entity[];
@@ -74,7 +81,7 @@ if (!cloudEnabled) {
       deleted = new Set(rows.filter(row => row.deleted).map(keyOf));
     }
     function renderPreview() {
-      preview = mergePreview(cloud, source!, deleted, choices, sourceDeleted);
+      preview = mergePreview(cloud, source!, deleted, choices, sourceDeleted, rolling);
       area.replaceChildren();
       const title = document.createElement('h3');
       title.className = 'data-preview-title';
@@ -130,9 +137,9 @@ if (!cloudEnabled) {
       confirmButton.addEventListener('click', () => void run(async () => {
         const expected = structuredClone(cloud);
         const approved = structuredClone(preview.data);
-        await repository.merge(expected, approved, preview.tombstones);
+        await repository.merge(expected, approved, preview.tombstones, rolling);
         const cache = await pendingBackup();
-        if (cache.pending.length) throw new Error('合并已保存在待同步队列，尚未确认云端成功。可在网络恢复后重试。');
+        if (cache.pending.length || (await commandBackup()).pending.length) throw new Error('合并已保存在待同步队列，尚未确认云端成功。可在网络恢复后重试。');
         const result = await repository.read();
         timerBar.sync(result);
         setMessage(`云端确认：${result.sessions.length} 条学习记录，共 ${result.sessions.reduce((n, row) => n + row.minutes, 0)} 分钟。请核对各来源并保留原始备份。`);
@@ -160,12 +167,99 @@ if (!cloudEnabled) {
       try { await action(); } catch (error) { setMessage(error instanceof Error ? error.message : String(error), true); }
       finally { controls.forEach((control, index) => { control.disabled = previous[index]; }); }
     }
+    function showTimerRecovery(cache: Cache) {
+      if (!rolling) return false;
+      const original = cache.rows.find(row => row.kind === 'timer' && row.id === 'current' && !row.deleted);
+      const timer = original?.payload as Timer | null | undefined;
+      if (!timer || !original) return false;
+      const mixed = cache.pending.find(operation => operation.changes.some(row => row.kind === 'prepTasks') &&
+        operation.changes.some(row => row.kind === 'timer' && row.id === 'current' &&
+          !row.deleted && row.payload === null && row.expected === original.version) &&
+        operation.changes.some(row => row.kind === 'sessions' && row.id === timer.id && !row.deleted && row.expected === null));
+      const session = mixed?.changes.find(row => row.kind === 'sessions' && row.id === timer.id)?.payload as Session | undefined;
+      if (!mixed || !session || session.id !== timer.id) return false;
+      const selections = mixed.changes.flatMap(row => row.kind === 'prepTasks' && !row.deleted &&
+        Number.isSafeInteger(row.expected) && (row.payload as { done?: boolean })?.done === true
+        ? [{ id: row.id, expected: row.expected! }] : []);
+      const copy = document.createElement('p');
+      copy.textContent = `恢复计时预览 · ${session.day} · ${cloud.subjects.find(subject => subject.id === session.subjectId)?.name ?? session.subjectId} · ${session.minutes} 分钟 · 勾选 ${selections.length} 项。云端会核对原计时及已有记录，略过失效任务。`;
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'study-action primary';
+      save.textContent = '确认恢复计时';
+      const remaining = document.createElement('button');
+      remaining.type = 'button';
+      remaining.className = 'study-action';
+      remaining.textContent = '查看队列中的其他业务记录';
+      remaining.hidden = true;
+      remaining.addEventListener('click', () => void run(async () => {
+        await fresh();
+        choices = {};
+        renderPreview();
+      }));
+      save.addEventListener('click', () => void run(async () => {
+        const recovered = await repository.recoverTimer(session, timer, original.version, selections);
+        if (recovered.outcome !== 'confirmed') throw new Error('恢复请求已保留，尚未确认云端结果。');
+        const skipped = recovered.skipped?.map(task => task.id + '（' + task.reason + '）') ?? [];
+        setMessage('云端已确认学习记录。' + (skipped.length ? '已略过任务：' + skipped.join('、') : ''));
+        timerBar.sync(recovered.data);
+        if (cache.pending.length > 1) {
+          save.remove();
+          remaining.hidden = false;
+        } else {
+          recovery.replaceChildren();
+          area.replaceChildren();
+        }
+      }));
+      recovery.replaceChildren(copy, save, remaining);
+      area.replaceChildren(recovery);
+      return true;
+    }
+    async function showCommandRecovery(input: unknown) {
+      const { legacy, commands } = await repository.previewOutbox(input);
+      const title = document.createElement('h3');
+      title.textContent = '待同步请求恢复预览';
+      const note = document.createElement('p');
+      note.textContent = '核对后可按原标识和版本提交。已提交的请求会核对回执，版本冲突或失效请求会留在队列中。';
+      const requests = document.createElement('ol');
+      for (const operation of [...legacy, ...commands]) {
+        const row = document.createElement('li');
+        const detail = document.createElement('details');
+        const summary = document.createElement('summary');
+        const step = 'command' in operation && typeof operation.command === 'object'
+          ? operation.command as { type: string } : undefined;
+        const labels: Record<string, string> = { timerFinish: '计时结算', manual: '备考修改', import: '备考任务导入', restore: '备份合并' };
+        summary.textContent = `${step ? labels[step.type] : '前序 Study 请求'} · ${operation.id}`;
+        const values = document.createElement('pre');
+        detail.addEventListener('toggle', () => {
+          if (detail.open && !values.textContent) values.textContent = JSON.stringify(operation, null, 2);
+        });
+        detail.append(summary, values);
+        row.append(detail);
+        requests.append(row);
+      }
+      const confirm = document.createElement('button');
+      confirm.type = 'button'; confirm.className = 'study-action primary';
+      confirm.textContent = '确认恢复待同步请求';
+      confirm.addEventListener('click', () => void run(async () => {
+        const result = await repository.restoreOutbox(input);
+        area.replaceChildren();
+        setMessage(result.conflict
+          ? `已保留 ${result.pending} 项待同步请求。云端报告冲突。${result.conflict}`
+          : result.pending ? `已保留 ${result.pending} 项待同步请求，等待云端确认。`
+            : '云端已确认全部待同步请求。相同标识的重试使用原回执。', !!result.conflict);
+        timerBar.sync(await repository.read());
+      }));
+      area.replaceChildren(title, note, requests, confirm);
+      setMessage('已核对文件账号和请求顺序。请查看预览后确认。');
+    }
     sourceInput.addEventListener('change', event => void run(async () => {
       source = undefined; sourceDeleted = []; area.replaceChildren();
       const input = event.target as HTMLInputElement;
       const file = input.files?.[0]; input.value = ''; if (!file) return;
       if (file.size > backupLimit) throw new Error('文件超过 64 MiB。');
       const text = await file.text(); const parsed = JSON.parse(text);
+      let sourceQueue: Cache | undefined;
       if (parsed.format === 'hikari-legacy-raw') {
         const entry = parsed.entries?.find((item: { key: string }) => item.key === 'current');
         if (!entry) throw new Error('原始备份缺少 current 记录；请保留文件以便人工恢复。');
@@ -174,31 +268,50 @@ if (!cloudEnabled) {
         if (await digest(parsed.rows) !== parsed.sha256) throw new Error('云端备份校验和不一致。');
         source = materialize(parsed.rows);
         sourceDeleted = (parsed.rows as Entity[]).filter(row => row.deleted);
-      } else if (parsed.format === 'hikari-desk-outbox' && parsed.version === 1) {
+      } else if (parsed.format === 'hikari-desk-cloud' && parsed.version === 1 && parsed.schema === 2) {
+        if (!Array.isArray(parsed.businessRows) || await digest(parsed.businessRows) !== parsed.sha256) {
+          throw new Error('云端业务备份校验和不一致。');
+        }
+        source = materialize(parsed.businessRows);
+        sourceDeleted = (parsed.businessRows as Entity[]).filter(row => row.deleted);
+      } else if (parsed.format === 'hikari-desk-outbox' && parsed.version === 2) {
+        await showCommandRecovery(parsed);
+        return;
+      } else if (parsed.format === 'hikari-desk-outbox' && parsed.version === 1 && !Object.hasOwn(parsed, 'commands')) {
         // Queue backup contains optimistic local values, never writes queued RPCs directly.
         const rows = projected(parsed.cache);
+        sourceQueue = parsed.cache as Cache;
         source = materialize(rows); sourceDeleted = rows.filter(row => row.deleted);
       } else source = importBackup(text);
-      await repository.read(); await fresh(); choices = {}; renderPreview();
+      await repository.read(); await fresh(); choices = {};
+      if (sourceQueue && showTimerRecovery(sourceQueue)) {
+        setMessage('已读取旧队列的计时结算。请核对原记录和预览。');
+        return;
+      }
+      renderPreview();
       setMessage('已验证来源格式和关联。请核对预览后确认。');
     }));
     cloudExportBtn.addEventListener('click', () => void run(async () => {
       await owner(); const { data, error } = await client().rpc('desk_snapshot'); if (error) throw error;
       materialize(data as Entity[]);
-      download({ format: 'hikari-desk-cloud', version: 1, schema: 1, exportedAt: new Date().toISOString(),
-        rows: data, sha256: await digest(data) }, 'cloud-backup');
+      const v2 = await repository.prepProtocol() === 2;
+      download({ format: 'hikari-desk-cloud', version: 1, schema: v2 ? 2 : 1, exportedAt: new Date().toISOString(),
+        ...(v2 ? { businessRows: data } : { rows: data }), sha256: await digest(data) }, 'cloud-backup');
       setMessage('完整云端备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。');
     }));
     const outbox = async () => {
-      const cache = await pendingBackup();
-      download({ format: 'hikari-desk-outbox', version: 1, exportedAt: new Date().toISOString(), cache }, 'outbox');
+      const backup = await outboxBackup();
+      const { accountId, cache, commands } = backup;
+      download({ format: 'hikari-desk-outbox', version: commands.pending.length ? 2 : 1, exportedAt: new Date().toISOString(),
+        cache, ...(commands.pending.length ? { accountId, commands: { pending: commands.pending } } : {}) }, 'outbox');
+      return backup;
     };
     outboxBtn.addEventListener('click', () => void run(async () => {
       await outbox();
       setMessage('已导出当前账号在本设备的缓存与待同步队列。请妥善保存，以便核对或作为来源文件导入。');
     }));
     root.querySelector('[data-discard]')!.addEventListener('click', () => void run(async () => {
-      await outbox();
+      const backup = await outbox();
       if (!confirm(
         '对象：当前账号在本设备的全部待同步修改。\n' +
         '后果：确认后将永久清除本设备的待同步队列并重新读取云端数据；未同步的修改仅能通过刚才下载的队列备份文件重新预览导入。\n\n' +
@@ -207,7 +320,7 @@ if (!cloudEnabled) {
         setMessage('已取消放弃操作，本设备待同步队列未改变；刚才导出的队列备份可保留备查。');
         return;
       }
-      await discardPending(); timerBar.sync(await repository.read()); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
+      await discardPending(backup); timerBar.sync(await repository.read()); source = undefined; sourceDeleted = []; choices = {}; area.replaceChildren();
       setMessage('已重新读取云端。可选择刚导出的队列文件，预览并合并需要保留的内容。');
     }));
     root.querySelector('[data-retry]')!.addEventListener('click', () => void run(async () => {

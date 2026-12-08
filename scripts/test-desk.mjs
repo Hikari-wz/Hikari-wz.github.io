@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { academic, sundayFixture, mondayAt, record, result } from './fixtures/academic.mjs';
+import { rollingAcademicFixture } from './fixtures/rolling-academic.mjs';
+import { propose, recordDecision } from '../src/features/academic/review.ts';
 import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
 import { flatten, diff, materialize, equal } from '../src/features/desk/entities.ts';
 import { mergePreview, totals } from '../src/features/desk/migration.ts';
@@ -352,4 +354,175 @@ test('actual PostgreSQL migration, prep references, immutable storage paths, ano
     assert.ok(rows.some(row => row.kind === 'prepMaterials' && row.id === confirmedFileId && row.deleted));
     await assert.rejects(finishUpload(), /row-level security/i);
   } finally { await db.close(); }
+});
+
+test('Rolling Prep fences v1 after activation, preserves prior receipts, and protects task rows and private events', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data } = prepFixture();
+    const initialId = randomUUID();
+    const initialChanges = diff([], data);
+    const before = await fixture.commit(userA, initialId, initialChanges);
+    await assert.rejects(fixture.as(userA, 'select desk_private.enable_rolling_prep($1)', [userA]), {code:'42501'});
+    await assert.rejects(fixture.as(userA, 'select desk_private.desk_commit_core($1,$2)', [randomUUID(), '[]']), {code:'42501'});
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    assert.deepEqual(await fixture.snapshot(userA), before);
+    assert.deepEqual(await fixture.commit(userA, initialId, initialChanges), before);
+    const task = before.find(row => row.kind === 'prepTasks');
+    const change = {...task, expected:task.version, payload:{...task.payload, done:true}};
+    const command = {type:'manual',actions:[{id:task.id,expected:task.version,action:'complete'}]};
+    const v2 = async (id, changes, cmd) => (await fixture.as(userA,
+      'select public.desk_commit_v2($1,$2,$3) as result',
+      [id, JSON.stringify(changes), JSON.stringify(cmd)])).rows[0].result;
+    await assert.rejects(fixture.commit(userA,randomUUID(),[change]),{code:'22023'});
+    await assert.rejects(v2(randomUUID(),[{...change, payload:{...change.payload, originalWeek:'2026-12-21'}}],command),{code:'22023'});
+    await assert.rejects(v2(randomUUID(),[{...change, deleted:true,payload:null}],command),{code:'22023'});
+    const operationId = randomUUID();
+    const receipt = await v2(operationId,[change],command);
+    assert.deepEqual(await v2(operationId,[change],command),receipt);
+    await assert.rejects(v2(randomUUID(),[change],command),{code:'40001'});
+    const status = (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
+    assert.equal(status.protocol,2);
+    const history = (await fixture.as(userA,
+      'select public.desk_prep_history($1,$2,$3,0,0) as result',
+      [task.payload.termId,task.payload.courseId,status.upper])).rows[0].result;
+    assert.deepEqual(history.events.map(event=>event.action),['baseline','complete']);
+    assert.equal(history.events[1].after.originalWeek,task.payload.week);
+    assert.equal(history.events[1].after.originBasis,'observed');
+    const restored = {...task, id:'restored-archived', expected:null, ordinal:2,
+      payload:{...task.payload,id:'restored-archived',disposition:'archived',reason:'备份中的归档原因'}};
+    const restore = {type:'restore',actions:[{id:restored.id,expected:null,action:'create'}]};
+    await assert.rejects(v2(randomUUID(),[{...restored,payload:{...restored.payload,disposition:'voided'}}],restore),{code:'22023'});
+    await v2(randomUUID(),[restored],restore);
+    const afterRestore = (await fixture.snapshot(userA)).find(row=>row.id===restored.id).payload;
+    assert.equal(afterRestore.disposition,'archived');
+    assert.equal(afterRestore.originBasis,'observed');
+    assert.equal(afterRestore.originalWeek,task.payload.week);
+    const settings = before.find(row=>row.kind==='settings');
+    await fixture.commit(userA,randomUUID(),[{...settings,expected:settings.version,payload:{...settings.payload,timezone:'UTC'}}]);
+    const nextStatus = (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
+    assert.equal(nextStatus.pendingTimezone,'UTC');
+    assert.equal(nextStatus.writesEnabled,true);
+    await assert.rejects(fixture.as(userA, 'select desk_private.set_rolling_prep_writes($1,false)', [userA]), {code:'42501'});
+    await fixture.db.query('select desk_private.set_rolling_prep_writes($1,false)', [userA]);
+    assert.deepEqual(await v2(operationId,[change],command),receipt);
+    await assert.rejects(v2(randomUUID(),[change],command),{code:'40001'});
+    const done = (await fixture.snapshot(userA)).find(row => row.id === task.id);
+    await assert.rejects(v2(randomUUID(),[{ ...done, expected: done.version, payload:{ ...done.payload, done:false } }],
+      { type:'manual', actions:[{ id:done.id, expected:done.version, action:'reopen' }] }),
+    {code:'55000', detail:'ROLLING_PREP_WRITES_PAUSED'});
+    assert.equal((await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status.writesEnabled,false);
+    assert.equal((await fixture.as(userB, 'select public.desk_prep_status() as status')).rows[0].status.protocol,1);
+    await assert.rejects(fixture.as(userA, 'select * from desk_private.prep_events'),{code:'42501'});
+  } finally {
+    await fixture.db.close();
+  }
+});
+
+test('Rolling Prep backup preview protects cloud dispositions, original weeks, completion and tombstones', () => {
+  const { data } = prepFixture();
+  data.prepTasks[0].disposition = 'archived';
+  data.prepTasks[0].reason = '已整理';
+  data.prepTasks[0].originalWeek = '2026-12-21';
+  data.prepTasks[0].originBasis = 'observed';
+  const { data: oldBackup } = prepFixture();
+  oldBackup.prepTasks[0].done = true;
+  const preview = mergePreview(data, oldBackup, new Set(), {}, [], true);
+  assert.equal(preview.conflicts[0].keepCloudOnly, true);
+  assert.deepEqual(preview.data.prepTasks, data.prepTasks);
+  const row = flatten(data).find(item => item.kind === 'prepTasks');
+  const tombstone = { ...row, deleted: true, payload: null };
+  const empty = structuredClone(data);
+  empty.prepTasks = [];
+  assert.equal(mergePreview(data, empty, new Set(), {}, [tombstone], true).conflicts[0].keepCloudOnly, true);
+  const restored = mergePreview(empty, oldBackup, new Set(), {}, [], true).data.prepTasks[0];
+  assert.equal(restored.id, oldBackup.prepTasks[0].id);
+  assert.equal(restored.done, true);
+  assert.equal(restored.originalWeek, undefined);
+});
+
+test('v2 T12 saves the timer and persists an immediate Academic invalidation with no extra client writes', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data, term, acceptedAt, session } = rollingAcademicFixture();
+    await fixture.commit(userA, randomUUID(), diff([], data));
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1',
+      [userA, new Date(acceptedAt).toISOString()]);
+    const before = await fixture.snapshot(userA);
+    const next = materialize(before);
+    next.timer = null;
+    next.sessions.push(session);
+    const changes = diff(before, next);
+    const command = { type: 'timerFinish', selections: [] };
+    const submit = (id, rows = changes) => fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3) as receipt',
+      [id, JSON.stringify(rows), JSON.stringify(command)]);
+    const adjustment = before.find(row => row.kind === 'adjustments');
+    await assert.rejects(submit(randomUUID(), [...changes, {
+      ...adjustment, payload: { ...adjustment.payload, proposal: {} }, expected: adjustment.version,
+    }]), { code: '22023' });
+    assert.deepEqual(await fixture.snapshot(userA), before);
+
+    const id = randomUUID();
+    const first = await submit(id);
+    const after = await fixture.snapshot(userA);
+    const stored = after.find(row => row.kind === 'adjustments').payload;
+    assert.equal(stored.state, 'invalid');
+    assert.equal(stored.endedAt, acceptedAt);
+    assert.deepEqual(stored.proposal, adjustment.payload.proposal);
+    const second = await submit(id);
+    assert.deepEqual(second.rows, first.rows);
+    assert.deepEqual(await fixture.snapshot(userA), after);
+    assert.equal(after.filter(row => row.kind === 'sessions' && row.id === session.id).length, 1);
+
+    const otherDevice = materialize(await fixture.snapshot(userA));
+    const proposal = propose(otherDevice, term, acceptedAt + 60_000, true);
+    recordDecision(otherDevice, proposal, acceptedAt + 60_000);
+    await fixture.commit(userA, randomUUID(), diff(after, otherDevice));
+    assert.deepEqual(materialize(await fixture.snapshot(userA)).academic.adjustments.map(item => item.state), ['invalid','pending']);
+  } finally { await fixture.db.close(); }
+});
+
+test('Rolling Prep restore preview rejects new merge links to missing, archived or wrong-course tasks', () => {
+  const cloud = prepFixture().data;
+  const target = cloud.prepTasks[0];
+  const merged = { ...target, id: 'joined-task', disposition: 'merged', reason: 'synthetic merge' };
+  for (const [id, overrides] of [
+    ['missing', {}],
+    [target.id, { courseId: 'school-1' }],
+    [target.id, { disposition: 'archived', reason: 'already archived' }],
+  ]) {
+    const current = structuredClone(cloud);
+    if (id === target.id && overrides.disposition) Object.assign(current.prepTasks[0], overrides);
+    const source = structuredClone(current);
+    source.prepTasks = [{ ...merged, ...(!overrides.disposition ? overrides : {}), mergedInto: id }];
+    const result = mergePreview(current, source, new Set(), {}, [], true);
+    assert.equal(result.added, 0);
+    assert.equal(result.conflicts[0].key, 'prepTasks/joined-task');
+    assert.equal(result.conflicts[0].keepCloudOnly, true);
+    assert.deepEqual(mergePreview(current, source, new Set(), { 'prepTasks/joined-task': 'cloud' }, [], true).data, current);
+  }
+});
+
+test('cancelling a pending timezone switch and server import fingerprints follow the v2 contract', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data } = prepFixture();
+    const firstZone = data.settings.timezone;
+    await fixture.commit(userA, randomUUID(), diff([], data));
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    const changeZone = async timezone => {
+      const rows = await fixture.snapshot(userA);
+      const next = materialize(rows);
+      next.settings.timezone = timezone;
+      await fixture.commit(userA, randomUUID(), diff(rows, next));
+      return (await fixture.as(userA, 'select public.desk_prep_status() as status')).rows[0].status;
+    };
+    assert.equal((await changeZone('America/New_York')).pendingTimezone, 'America/New_York');
+    assert.equal((await changeZone(firstZone)).pendingTimezone, null);
+    const { keys } = (await fixture.as(userA, 'select public.desk_prep_fingerprints($1) as keys',
+      [JSON.stringify(['C', 'C++', ' Ｃ＋＋ '])])).rows[0];
+    assert.notEqual(keys[0], keys[1]);
+    assert.equal(keys[1], keys[2]);
+  } finally { await fixture.db.close(); }
 });

@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chromium, devices } from 'playwright-core';
 import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
 import { academic, record } from './fixtures/academic.mjs';
 import { diff, materialize } from '../src/features/desk/entities.ts';
-import { testPrepBrowser } from './test-prep-browser.mjs';
+import { testPrepBrowser, testRollingPrepBrowser } from './test-prep-browser.mjs';
 
 const database=await deskDatabase();
 await database.commit(userA,randomUUID(),diff([],academic().data));
@@ -22,6 +23,8 @@ const user = id => ({id,aud:'authenticated',role:'authenticated',email:id===user
   app_metadata:{provider:'email', ...(id===userA ? {desk_task_center_url:taskCenterUrl} : {})},user_metadata:{},created_at:new Date().toISOString()});
 const mime={html:'text/html',js:'text/javascript',css:'text/css',png:'image/png',svg:'image/svg+xml',webmanifest:'application/manifest+json'};
 let failRead=false, loseResponse=false, commits=0;
+let legacyDir;
+let serveLegacy = false;
 const files = new Map();
 const prepBucket = '/storage/v1/object/desk-prep-files';
 const synthetic = {
@@ -117,15 +120,30 @@ const server=createServer(async(req,res)=>{
         if(loseResponse) {loseResponse=false;req.socket.destroy();return;}
         return send(200,data);
       }
+      if (url.pathname.endsWith('/desk_prep_status')) {
+        return send(200, (await database.as(id,'select public.desk_prep_status() as data')).rows[0].data);
+      }
+      if (url.pathname.endsWith('/desk_prep_history')) {
+        return send(200, (await database.as(id,'select public.desk_prep_history($1,$2,$3,$4,$5) as data',
+          [input.term_id,input.course_id,input.upper_seq,input.after_seq,input.after_item])).rows[0].data);
+      }
+      if (url.pathname.endsWith('/desk_prep_fingerprints')) {
+        return send(200, (await database.as(id,'select public.desk_prep_fingerprints($1) as data',
+          [JSON.stringify(input.titles)])).rows[0].data);
+      }
+      if (url.pathname.endsWith('/desk_commit_v2')) {
+        return send(200, (await database.as(id,'select public.desk_commit_v2($1,$2,$3) as data',
+          [input.operation_id,JSON.stringify(input.changes),JSON.stringify(input.command)])).rows[0].data);
+      }
       if(url.pathname.endsWith('/desk_snapshot')) {
         if (synthetic.snapshotDelayMs) await delay(synthetic.snapshotDelayMs);
         return send(200,await database.snapshot(id));
       }
     }
     const path=url.pathname.endsWith('/')?url.pathname+'index.html':url.pathname;
-    const bytes=await readFile(join('dist-cloud',path));
+    const bytes=await readFile(join(serveLegacy ? join(legacyDir,'dist') : 'dist-cloud',path));
     res.writeHead(200,{'Content-Type':mime[path.split('.').pop()]??'application/octet-stream','Cache-Control':'no-store'}).end(bytes);
-  }catch(error){if(url.pathname.startsWith('/rest/'))console.log('Expected API rejection:',error.code??'error');send(error.code?400:404,{code:error.code,message:error.message});}
+  }catch(error){if(url.pathname.startsWith('/rest/'))console.log('Expected API rejection:',error.code??'error');send(error.code?400:404,{code:error.code,message:error.message,details:error.detail});}
 });
 server.listen(0,'127.0.0.1'); await once(server,'listening');
 const base='http://127.0.0.1:'+server.address().port;
@@ -134,6 +152,27 @@ async function build() {
     ASTRO_TELEMETRY_DISABLED:'1',PUBLIC_DESK_DATA_MODE:'cloud',PUBLIC_SUPABASE_URL:base,PUBLIC_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_synthetic'}});
   let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
   const [code]=await once(child,'exit');assert.equal(code,0,output);
+}
+async function loadLegacyStudy() {
+  legacyDir = await mkdtemp(join(tmpdir(), 'hikari-old-study-'));
+  const baseline = '2d0f4c199b00df7bbeffd722d7ca3fc2a4c5dcc0';
+  const archive = spawn('git', ['archive', baseline], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const extract = spawn('tar', ['-x', '-C', legacyDir], { stdio: ['pipe', 'inherit', 'inherit'] });
+  archive.stdout.pipe(extract.stdin);
+  const codes = await Promise.all([once(archive, 'exit'), once(extract, 'exit')]);
+  assert.deepEqual(codes.map(([code]) => code), [0, 0]);
+  await symlink(join(process.cwd(), 'node_modules'), join(legacyDir, 'node_modules'), 'dir');
+  const child = spawn(process.execPath, ['node_modules/astro/bin/astro.mjs', 'build'], {
+    cwd: legacyDir,
+    env: { ...process.env, ASTRO_TELEMETRY_DISABLED: '1', PUBLIC_DESK_DATA_MODE: 'cloud',
+      PUBLIC_SUPABASE_URL: base, PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_synthetic' },
+  });
+  let output = '';
+  child.stdout.on('data', data => output += data);
+  child.stderr.on('data', data => output += data);
+  assert.equal((await once(child, 'exit'))[0], 0, output);
+  serveLegacy = true;
+  return () => { serveLegacy = false; };
 }
 let browser;
 try {
@@ -396,6 +435,8 @@ try {
   assert.ok(await a.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   console.log('Logout privacy, different-account cache isolation and mobile-width layout verified.');
   await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
+  await testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy });
 } finally {
   await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await database.db.close();
+  if (legacyDir) await rm(legacyDir, { recursive: true, force: true });
 }

@@ -1,10 +1,11 @@
-import { PGlite } from '@electric-sql/pglite';
 import { readFile, readdir } from 'node:fs/promises';
 export const userA = '11111111-1111-4111-8111-111111111111';
 export const userB = '22222222-2222-4222-8222-222222222222';
-export async function deskDatabase() {
-  const db = new PGlite();
-  await db.exec(`create role anon; create role authenticated;
+export async function installDeskSchema(execute) {
+  await execute(`do $$ begin
+    if not exists(select 1 from pg_roles where rolname='anon') then create role anon; end if;
+    if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated; end if;
+  end $$;
     create schema auth;
     create table auth.users(id uuid primary key);
     insert into auth.users values('${userA}'),('${userB}');
@@ -30,8 +31,13 @@ export async function deskDatabase() {
     grant usage on schema storage to anon;
     grant select,insert,update,delete on storage.objects to authenticated,anon;`);
   for (const file of (await readdir('supabase/migrations')).filter(name=>name.endsWith('.sql')).sort()) {
-    await db.exec(await readFile('supabase/migrations/'+file,'utf8'));
+    await execute(await readFile('supabase/migrations/'+file,'utf8'));
   }
+}
+export async function deskDatabase() {
+  const { PGlite } = await import('@electric-sql/pglite');
+  const db = new PGlite();
+  await installDeskSchema(sql => db.exec(sql));
   async function as(user, sql, params = []) {
     return db.transaction(async tx => {
       await tx.exec('set local role ' + (user ? 'authenticated' : 'anon'));

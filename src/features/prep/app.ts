@@ -1,15 +1,20 @@
 import { cloudEnabled, client } from '../desk/client.ts';
-import { openCloudRepository, pendingBackup, pendingWriteMessage, projected } from '../desk/repository.ts';
+import { openCloudRepository, pendingBackup, pendingWriteMessage, projected, type PrepStatus, type PrepWrite } from '../desk/repository.ts';
 import { createTimerBar } from '../desk/timer-bar.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { channelName } from '../study/storage.ts';
 import { localClock, monday, shiftDay, validDay } from '../study/time.ts';
 import { parsePrepMarkdown } from './import.ts';
 import { createMaterials } from './materials.ts';
+import { scheduleOf } from '../academic/allocation.ts';
+import { inputsOf } from '../academic/model.ts';
 import {
+  prepDisposition, prepOriginalWeek, prepOriginBasis, prepTaskIsActionable,
   type DeskData,
   type PrepTask,
 } from './model.ts';
+import { prepHistoryCache } from './history-cache.ts';
+import { backlogTasks, historyForWeek, initialPlanningWeek, organizedPositions, planningWeekAt, type PrepHistoryEvent } from './rolling.ts';
 
 type CloudRepository = Awaited<ReturnType<typeof openCloudRepository>>;
 type Tab = 'routes' | 'materials';
@@ -52,8 +57,11 @@ let refreshedAt = 0;
 let refreshGeneration = 0;
 let sessionOwner = '';
 const openWeeks = new Set<string>();
+let planning: Extract<PrepStatus, { protocol: 2 }> | undefined;
+const prepWritesPaused = () => planning?.writesEnabled === false;
+const dispositionLabel = { active: '待完成', archived: '已归档', merged: '已合并', voided: '已撤销新增' };
 
-const currentMonday = () => monday(localClock(Date.now(), data.settings.timezone).day);
+const currentMonday = () => planning?.week ?? monday(localClock(Date.now(), data.settings.timezone).day);
 const tasksOf = (state: DeskData) => state.prepTasks ?? [];
 const materialsOf = (state: DeskData) => state.prepMaterials ?? [];
 const taskId = (id: string) => (task: PrepTask) => task.id === id;
@@ -223,7 +231,8 @@ function courseLabel(state: DeskData, id: string) {
 
 function tasksFor(state: DeskData, termId: string, courseId: string, week: string) {
   return tasksOf(state)
-    .filter(task => task.termId === termId && task.courseId === courseId && task.week === week)
+    .filter(task => task.termId === termId && task.courseId === courseId && task.week === week &&
+      prepDisposition(task) !== 'voided')
     .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id));
 }
 
@@ -277,6 +286,83 @@ function taskCounts(state: DeskData, termId: string, courseId: string, week: str
   return { total: tasks.length, done: tasks.filter(task => task.done).length, tasks };
 }
 
+function progressLabel(done: number, total: number, week: string) {
+  if (planning && week < planning.week) return '已结束 · 查看历史统计';
+  if (planning && week === planning.week) return '进行中 · 查看执行统计';
+  return total ? `${done}/${total} 项完成` : '本周无任务';
+}
+
+type HistoryRow = Omit<PrepHistoryEvent, 'acceptedAt'> & {
+  acceptedAt: string; action: string; reason: string | null;
+  effectiveAt: string | null; nextTimezone: string | null; initialTitleFingerprint: string | null;
+};
+const historyCache = prepHistoryCache<HistoryRow>();
+async function historyRows(scope: { termId: string; courseId: string }, plan: NonNullable<typeof planning>) {
+  const key = JSON.stringify([sessionOwner, plan.startedAt, scope.termId, scope.courseId]);
+  return historyCache.read(key, plan.upper, async cursor => {
+    if (blocked) throw new Error('登录状态已改变。');
+    const { data: page, error } = await client().rpc('desk_prep_history', {
+      term_id: scope.termId, course_id: scope.courseId, upper_seq: plan.upper,
+      after_seq: cursor.seq, after_item: cursor.itemIndex,
+    });
+    if (error) throw error;
+    if (blocked) throw new Error('登录状态已改变。');
+    return page;
+  });
+}
+
+async function renderHistory(host: HTMLElement, scope: { termId: string; courseId: string }, week: string,
+  plan: NonNullable<typeof planning>) {
+  host.textContent = '正在读取云端历史…';
+  try {
+    if (week > plan.week) { host.textContent = '该周尚未开始。'; return; }
+    if (week < plan.initialWeek) { host.textContent = '该周历史未覆盖，周末状态未知。'; return; }
+    const rows = await historyRows(scope, plan);
+    if (blocked || !host.isConnected) return;
+    const initial = initialPlanningWeek(Date.parse(plan.startedAt), plan.initialTimezone);
+    const zones = rows.filter(row => row.effectiveAt && row.nextTimezone).map(row =>
+      ({ effectiveAt: Date.parse(row.effectiveAt!), timezone: row.nextTimezone! }));
+    let span = initial;
+    while (span.week < week) span = planningWeekAt(span, span.end, zones);
+    const baseline = rows.filter(row => row.action === 'baseline').map(row => row.after);
+    const events = rows.filter(row => row.action !== 'baseline' && row.action !== 'timezone')
+      .map(row => ({ ...row, acceptedAt: Date.parse(row.acceptedAt) }));
+    const { coverage, stats } = historyForWeek(scope, span, Date.parse(plan.serverNow),
+      { startedAt: Date.parse(plan.startedAt), baseline }, events);
+    const ratio = (done: number, total: number) => total ? `${done}/${total}` : '无任务';
+    host.replaceChildren(element('p', 'study-muted', coverage === 'partial' ? '部分覆盖 · 启用前的执行状态未知。' :
+      coverage === 'full' ? `云端确认截至 ${new Date(Math.min(Date.parse(plan.serverNow), span.end)).toLocaleString('zh-CN', { timeZone: span.timezone })}`
+        : '该周历史未覆盖，周末状态未知。'));
+    if (!stats) return;
+    host.append(
+      element('p', '', `原定 ${ratio(stats.original.done, stats.original.total)} · 首次观察 ${stats.original.observed} 项`),
+      element('p', '', `全部执行 ${ratio(stats.execution.done, stats.execution.total)} · 移出 ${stats.execution.moved} · 归档 ${stats.execution.archived} · 合并 ${stats.execution.merged}`),
+      element('p', '', `已安排补学 ${ratio(stats.scheduledBacklog.done, stats.scheduledBacklog.total)} · 移出 ${stats.scheduledBacklog.moved}`),
+      element('p', '', `整体路线 ${ratio(stats.route.done, stats.route.total)} · 归档 ${stats.route.archived} · 合并 ${stats.route.merged}`),
+    );
+    const changes = rows.filter(row => row.before && row.reason &&
+      Date.parse(row.acceptedAt) >= span.start && Date.parse(row.acceptedAt) < span.end);
+    if (changes.length) {
+      const history = element('ul');
+      for (const row of changes) {
+        const title = tasksOf(data).find(task => task.id === row.after.id)?.title ?? row.after.id;
+        const action = row.action === 'archive' ? '归档' : row.action === 'merge' ? '合并' :
+          `${row.before!.week} → ${row.after.week}`;
+        history.append(element('li', '', `${title} · ${action} · ${row.reason}`));
+      }
+      host.append(history);
+    }
+  } catch (error) {
+    if (!blocked && host.isConnected) {
+      host.replaceChildren(element('p', 'study-muted', '无法读取已确认历史。' + errorMessage(error)));
+      const retry = element('button', 'study-action', '重试');
+      retry.type = 'button';
+      retry.addEventListener('click', () => void renderHistory(host, scope, week, plan));
+      host.append(retry);
+    }
+  }
+}
+
 function weekNavigation() {
   const nav = element('div', 'prep-week-nav');
   nav.dataset.weekNav = '';
@@ -312,6 +398,8 @@ function courseControl(state: DeskData) {
 
 function taskActions(task: PrepTask, detail = false) {
   const actions = element('div', 'prep-task-actions');
+  if (prepDisposition(task) !== 'active' || prepWritesPaused()) return actions;
+  if (planning && task.done) return actions;
   if (!task.done) add(actions, button('计时', 'task-timer', { id: task.id, focusKey: `task-timer-${task.id}` }));
   add(actions, button('编辑', 'task-edit', { id: task.id, focusKey: `task-edit-${task.id}` }));
   if (detail) {
@@ -321,6 +409,14 @@ function taskActions(task: PrepTask, detail = false) {
     );
   }
   const dangerGroup = element('span', 'prep-danger-group');
+  if (planning) {
+    add(actions,
+      button(task.week < planning.week ? '结转' : '改期', 'task-reschedule', { id: task.id }),
+      button('合并', 'task-merge', { id: task.id }),
+      button('归档', 'task-archive', { id: task.id, className: 'study-action danger' }),
+    );
+    return actions;
+  }
   dangerGroup.append(button('删除', 'task-delete', { id: task.id, className: 'study-action danger', focusKey: `task-delete-${task.id}` }));
   actions.append(dangerGroup);
   return actions;
@@ -334,13 +430,21 @@ function taskItem(task: PrepTask, detail = false) {
   const checkbox = element('input');
   checkbox.type = 'checkbox';
   checkbox.checked = task.done;
-  checkbox.disabled = taskControlsBusy();
+  checkbox.disabled = taskControlsBusy() || prepWritesPaused();
   checkbox.dataset.action = 'task-toggle';
   checkbox.dataset.id = task.id;
   checkbox.dataset.focusKey = `task-toggle-${task.id}`;
   checkbox.setAttribute('aria-label', `${task.done ? '标记为未完成' : '标记为已完成'}：${task.title}`);
   const copy = element('div', 'prep-task-copy');
   add(copy, element('strong', '', task.title));
+  if (planning) {
+    const origin = prepOriginBasis(task) === 'observed' ? '首次观察周' : '原定周';
+    const disposition = prepDisposition(task);
+    add(copy, element('small', 'study-muted prep-task-meta',
+      `${origin} ${prepOriginalWeek(task)} · 执行周 ${task.week}` +
+      (disposition === 'active' ? '' : ` · ${dispositionLabel[disposition]}：${task.reason}`) +
+      (task.estimateMinutes ? ` · 估时 ${task.estimateMinutes} 分钟` : '')));
+  }
   if (task.notes) {
     const notes = element('details', 'prep-task-notes-wrap');
     notes.append(
@@ -349,7 +453,7 @@ function taskItem(task: PrepTask, detail = false) {
     );
     copy.append(notes);
   }
-  add(top, checkbox, copy);
+  add(top, prepDisposition(task) === 'active' ? checkbox : null, copy);
   item.append(top);
   item.append(taskActions(task, detail));
   return item;
@@ -372,7 +476,7 @@ function homeCourseCard(state: DeskData, courseId: string) {
   const heading = element('div', 'prep-course-heading');
   add(heading,
     link(course, routeUrl({ courseId, tab: 'routes' }), 'prep-course-link', `course-${courseId}`),
-    element('span', 'prep-course-count', counts.total ? `${counts.done}/${counts.total} 项完成` : '本周无任务'),
+    element('span', 'prep-course-count', progressLabel(counts.done, counts.total, route.week)),
   );
   const actions = element('div', 'prep-course-actions');
   add(actions, button('添加任务', 'task-add', { id: courseId, focusKey: `add-${courseId}` }));
@@ -438,6 +542,18 @@ function renderHome(state: DeskData) {
   }
   wrapper.append(courseSection);
   if (empty.length) wrapper.append(emptyCourses(state, empty));
+  if (planning) {
+    const courseBacklog = ids.map(courseId => ({
+      courseId, count: backlogTasks(tasksOf(state), { termId: route.termId, courseId }, planning!.week).length,
+    })).filter(item => item.count);
+    const pool = element('details', 'study-card prep-week-section prep-rolling-section');
+    pool.append(element('summary', '', `待补学池（${courseBacklog.reduce((total, item) => total + item.count, 0)} 项）`));
+    for (const { courseId, count } of courseBacklog) {
+      pool.append(link(`${courseLabel(state, courseId)} · ${count} 项`, routeUrl({ courseId }), 'study-action'));
+    }
+    if (!courseBacklog.length) pool.append(element('p', 'study-muted', '所选学期没有来自过去执行周的未完成任务。'));
+    wrapper.append(pool);
+  }
   return wrapper;
 }
 
@@ -448,7 +564,7 @@ function detailHero(state: DeskData, courseId: string) {
   const copy = element('div');
   add(copy,
     element('h2', '', course),
-    element('p', 'prep-week-copy', `${weekLabel(route.week)} · ${counts.total ? `${counts.done}/${counts.total} 项完成` : '本周无任务'}`),
+    element('p', 'prep-week-copy', `${weekLabel(route.week)} · ${progressLabel(counts.done, counts.total, route.week)}`),
   );
   const actions = element('div', 'prep-detail-actions');
   add(actions, button('添加任务', 'task-add', { id: courseId, className: 'study-action primary', focusKey: 'task-add-detail' }));
@@ -497,7 +613,7 @@ function renderRoutes(state: DeskData, courseId: string) {
     const summaryCopy = element('span');
     add(summaryCopy,
       element('strong', '', week === currentMonday() ? '当前周 · ' + weekLabel(week) : weekLabel(week)),
-      element('small', '', tasks.length ? `${done}/${tasks.length} 项完成` : '暂无任务'),
+      element('small', '', progressLabel(done, tasks.length, week)),
     );
     const addHere = button('添加', 'task-add', {
       id: courseId,
@@ -507,9 +623,49 @@ function renderRoutes(state: DeskData, courseId: string) {
     addHere.dataset.week = week;
     add(summary, summaryCopy, addHere);
     details.append(summary, taskList(tasks, true));
+    if (planning && !prepWritesPaused() && week === planning.week && tasks.some(prepTaskIsActionable)) {
+      const organize = button('整理本周排序', 'task-organize',
+        { id: courseId, focusKey: 'task-organize', className: 'study-action prep-organize' });
+      organize.dataset.week = week;
+      details.append(organize);
+    }
     weekList.append(details);
   }
   section.append(weekList);
+  if (planning) {
+    const scope = { termId: route.termId, courseId };
+    const rollingSections = element('div', 'prep-rolling-sections');
+    const clock = localClock(Date.parse(planning.serverNow), planning.timezone);
+    if (clock.day === shiftDay(planning.week, 6) && clock.minute >= 21 * 60) {
+      const candidates = tasksFor(state, scope.termId, scope.courseId, planning.week).filter(prepTaskIsActionable);
+      if (candidates.length) {
+        const sunday = element('details', 'prep-week-section prep-rolling-section');
+        sunday.append(element('summary', '', `周日计划 · 本周尚未完成（${candidates.length} 项）`),
+          element('p', 'study-muted', '这些任务仍在本周执行。选择改期可安排到后续周次。'), taskList(candidates));
+        rollingSections.append(sunday);
+      }
+    }
+    const backlog = backlogTasks(tasksOf(state), scope, planning.week);
+    const pool = element('details', 'prep-week-section prep-rolling-section');
+    pool.append(element('summary', '', `待补学池（${backlog.length} 项）`));
+    pool.append(backlog.length ? taskList(backlog) : element('p', 'study-muted', '没有来自过去执行周的未完成任务。'));
+    rollingSections.append(pool);
+    const history = element('details', 'prep-week-section prep-rolling-section');
+    const body = element('div', 'prep-history-body');
+    body.setAttribute('aria-live', 'polite');
+    const planningStatus = planning;
+    const selectedWeek = route.week;
+    history.append(element('summary', '', '历史与执行统计'), body);
+    history.addEventListener('toggle', () => {
+      if (history.open && !body.hasChildNodes()) void renderHistory(body, scope, selectedWeek, planningStatus);
+    });
+    rollingSections.append(history);
+    rollingSections.append(element('p', 'study-muted', `规划时区 ${planning.timezone}` +
+      (planning.pendingTimezone ? ` · 下周生效 ${planning.pendingTimezone}` : '') +
+      (planning.stale ? ' · 使用上次确认的周界' : '') +
+      (prepWritesPaused() ? ' · 备考写入已暂停，历史仍可查看' : '')));
+    section.append(rollingSections);
+  }
   return section;
 }
 
@@ -589,18 +745,22 @@ function reflectTaskControls() {
   const busy = taskControlsBusy();
   content.setAttribute('aria-busy', String(busy));
   content.querySelectorAll<HTMLInputElement>('input[data-action="task-toggle"]').forEach(input => {
-    input.disabled = busy;
+    input.disabled = busy || prepWritesPaused();
+  });
+  content.querySelectorAll<HTMLButtonElement>('button[data-action="task-add"]').forEach(control => {
+    control.disabled = prepWritesPaused();
   });
   const importButton = root.querySelector<HTMLButtonElement>('[data-action="import-open"]');
-  if (importButton) importButton.disabled = busy || blocked || !data;
+  if (importButton) importButton.disabled = busy || blocked || !data || prepWritesPaused();
 }
 
 function warnBeforeUnacceptedToggle(event: BeforeUnloadEvent) {
   event.preventDefault();
 }
 
-async function commit(change: (state: DeskData) => void, message: string | (() => string), toggle = false) {
+async function commit(change: (state: DeskData) => void, message: string | (() => string), toggle = false, intent?: PrepWrite) {
   if (!repository || blocked) throw new Error('当前页面已不能写入私人数据，请重新打开。');
+  if (prepWritesPaused()) throw new Error('备考写入已暂停，可继续查看历史。');
   if (taskControlsBusy()) throw new Error('正在处理任务，请稍候。');
   savingTask = true;
   reflectTaskControls();
@@ -613,7 +773,7 @@ async function commit(change: (state: DeskData) => void, message: string | (() =
       data = local;
       notify(pendingWriteMessage('pending'));
       render();
-    } : undefined);
+    } : undefined, planning ? intent : undefined);
     if (blocked) return;
     data = saved.data;
     const feedback = saved.outcome === 'confirmed'
@@ -629,7 +789,8 @@ async function commit(change: (state: DeskData) => void, message: string | (() =
 
 function nextPosition(tasks: PrepTask[], termId: string, courseId: string, week: string) {
   return Math.max(-1, ...tasks
-    .filter(task => task.termId === termId && task.courseId === courseId && task.week === week)
+    .filter(task => task.termId === termId && task.courseId === courseId && task.week === week &&
+      prepDisposition(task) === 'active')
     .map(task => task.position)) + 1;
 }
 
@@ -685,12 +846,20 @@ function openTaskDialog(
   form.dataset.form = task ? 'task-edit' : 'task-add';
   if (task) form.dataset.id = task.id;
   const course = selectInput('courseId', values, task?.courseId ?? presetCourseId ?? values[0][0], true);
+  course.disabled = Boolean(task && planning);
   course.dataset.focusKey = 'task-course';
   const week = dateInput('week', task?.week ?? presetWeek, true);
+  week.disabled = Boolean(task && planning);
   week.dataset.focusKey = 'task-week';
   const title = textInput('title', task?.title ?? '', true, 200);
   title.dataset.focusKey = 'task-title';
   const notes = textArea('notes', task?.notes ?? '', 5, 10_000);
+  const estimate = element('input');
+  estimate.type = 'number';
+  estimate.min = '1';
+  estimate.max = '10080';
+  estimate.name = 'estimateMinutes';
+  estimate.value = String(task?.estimateMinutes ?? '');
   notes.dataset.focusKey = 'task-notes';
   const fields = element('div', 'study-fields');
   add(fields,
@@ -703,18 +872,19 @@ function openTaskDialog(
   submit.dataset.focusKey = 'task-submit';
   add(actions, submit, button('取消', 'dialog-cancel'));
   actions.lastElementChild!.addEventListener('click', () => modal.close());
-  add(form, fields, field('任务标题', title), field('备注', notes), actions);
+  add(form, fields, field('任务标题', title), field('备注', notes),
+    planning ? field('估时（分钟，可选）', estimate) : null, actions);
   form.addEventListener('submit', event => {
     event.preventDefault();
     if (!form.reportValidity()) return;
-    const targetWeek = formValue(form, 'week');
+    const targetWeek = planning && task ? task.week : formValue(form, 'week');
     if (monday(targetWeek) !== targetWeek) {
       week.setCustomValidity('请选择周一作为任务所属周。');
       week.reportValidity();
       week.setCustomValidity('');
       return;
     }
-    const courseId = formValue(form, 'courseId');
+    const courseId = planning && task ? task.courseId : formValue(form, 'courseId');
     const taskTitle = formValue(form, 'title').trim();
     const taskNotes = formValue(form, 'notes').trim();
     void runDialogAction(modal, async () => {
@@ -725,11 +895,18 @@ function openTaskDialog(
         if (task) {
           const current = list.find(taskId(task.id));
           if (!current) throw new Error('任务已在另一个窗口删除，请刷新后重试。');
+          if (planning && (!prepTaskIsActionable(current) || JSON.stringify(current) !== JSON.stringify(task))) {
+            throw new Error('任务已经变化，请重新打开编辑表单。');
+          }
           const moved = current.courseId !== courseId || current.week !== targetWeek;
           current.courseId = courseId;
           current.week = targetWeek;
           current.title = taskTitle;
           current.notes = taskNotes;
+          if (planning) {
+            if (estimate.value) current.estimateMinutes = Number(estimate.value);
+            else delete current.estimateMinutes;
+          }
           if (moved) current.position = nextPosition(list, current.termId, courseId, targetWeek);
         } else {
           list.push({
@@ -741,9 +918,10 @@ function openTaskDialog(
             notes: taskNotes,
             done: false,
             position: nextPosition(list, route.termId, courseId, targetWeek),
+            ...(planning && estimate.value ? { estimateMinutes: Number(estimate.value) } : {}),
           });
         }
-      }, task ? '任务已更新。' : '任务已添加。');
+      }, task ? '任务已更新。' : '任务已添加。', false, { type: 'manual', action: task ? 'edit' : 'create' });
       modal.close();
     });
   });
@@ -773,6 +951,7 @@ async function runDialogAction(modal: HTMLDialogElement, action: () => Promise<v
 }
 
 async function deleteTask(id: string) {
+  if (planning) return;
   const task = tasksOf(data).find(taskId(id));
   if (!task || taskControlsBusy()) return;
   if (!confirm(
@@ -793,26 +972,134 @@ async function deleteTask(id: string) {
 }
 
 async function toggleTask(id: string, done: boolean) {
+  const shown = tasksOf(data).find(taskId(id));
   await commit(state => {
     const current = (state.prepTasks ?? []).find(taskId(id));
-    if (!current) throw new Error('任务已在另一个窗口变更，请刷新后重试。');
+    if (!current || prepDisposition(current) !== 'active') throw new Error('任务已在另一个窗口变更，请刷新后重试。');
+    if (planning && JSON.stringify(shown) !== JSON.stringify(current)) throw new Error('任务已变化，请核对后重新勾选。');
     current.done = done;
-  }, done ? '任务已完成。' : '任务已标记为未完成。', true);
+  }, done ? '任务已完成。' : '任务已标记为未完成。', true, { type: 'manual', action: done ? 'complete' : 'reopen' });
 }
 
 async function moveTask(id: string, direction: -1 | 1) {
+  const shown = tasksOf(data).find(taskId(id));
+  const scope = shown && tasksFor(data, shown.termId, shown.courseId, shown.week);
   await commit(state => {
     const current = (state.prepTasks ?? []).find(taskId(id));
     if (!current) throw new Error('任务已在另一个窗口变更。');
     const list = (state.prepTasks ?? [])
       .filter(item => item.termId === current.termId && item.courseId === current.courseId && item.week === current.week)
       .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id));
+    if (planning) {
+      if (JSON.stringify(tasksFor(state, current.termId, current.courseId, current.week)) !== JSON.stringify(scope)) {
+        throw new Error('排序组已变化，请刷新后重试。');
+      }
+      const active = list.filter(task => prepDisposition(task) === 'active');
+      const movable = active.filter(prepTaskIsActionable);
+      if (movable.some(task => active.some(other => other.id !== task.id && other.position === task.position))) {
+        throw new Error('存在重复排序位置，请先使用「整理本周排序」。');
+      }
+      const index = movable.findIndex(task => task.id === id);
+      const target = movable[index + direction];
+      if (index >= 0 && target) [current.position, target.position] = [target.position, current.position];
+      return;
+    }
     list.forEach((item, position) => { item.position = position; });
     const index = list.findIndex(item => item.id === id);
     const target = index + direction;
     if (index < 0 || target < 0 || target >= list.length) return;
     [list[index].position, list[target].position] = [list[target].position, list[index].position];
-  }, '任务顺序已更新。');
+  }, '任务顺序已更新。', false, { type: 'manual', action: 'reorder' });
+}
+
+function openLifecycleDialog(task: PrepTask, action: 'reschedule' | 'archive' | 'merge') {
+  if (!planning || !prepTaskIsActionable(task)) return;
+  const label = action === 'reschedule' ? (task.week < planning.week ? '结转' : '改期') :
+    action === 'archive' ? '归档' : '合并';
+  const modal = openDialog(label + '任务', task.title);
+  const form = element('form', 'study-form prep-task-form');
+  const week = dateInput('week', task.week < planning.week ? planning.week : shiftDay(task.week, 7), true);
+  week.min = planning.week;
+  const candidates = tasksOf(data).filter(target => target.id !== task.id && prepTaskIsActionable(target)
+    && target.termId === task.termId && target.courseId === task.courseId);
+  const target = selectInput('target', candidates.map(item => [item.id, `${item.title} · ${item.week}`]), '', true);
+  const reason = textInput('reason', '', true, 500);
+  if (action === 'reschedule') {
+    const term = data.academic.terms.find(item => item.id === task.termId);
+    const exams = term ? scheduleOf(inputsOf(data), term).filter(item => item.subjectId === task.courseId &&
+      item.kind === 'exam' && item.day && item.status !== 'cancelled') : [];
+    const warning = element('p', 'study-muted');
+    warning.setAttribute('aria-live', 'polite');
+    const checkExam = () => {
+      const past = exams.filter(exam => exam.day < week.value).at(-1);
+      warning.textContent = past ? `新执行周晚于「${past.title}」（${past.day}）。请核对调整原因。` : '';
+    };
+    week.addEventListener('change', checkExam);
+    checkExam();
+    form.append(field('新执行周（周一）', week), warning);
+  }
+  if (action === 'merge') {
+    if (!candidates.length) { modal.append(element('p', 'study-muted', '同课程同学期没有其他可合并的未完成任务。')); return; }
+    form.append(field('保留的任务', target));
+  }
+  form.append(field('原因', reason));
+  const submit = element('button', 'study-action primary', '确认' + label);
+  submit.type = 'submit';
+  form.append(submit);
+  modal.append(form);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void runDialogAction(modal, async () => {
+      if (action === 'reschedule' && (!validDay(week.value) || monday(week.value) !== week.value || week.value === task.week)) {
+        throw new Error('请选择不同的有效周一。');
+      }
+      const detail = reason.value.trim();
+      if (!detail) throw new Error('请填写操作原因。');
+      await commit(state => {
+        const list = tasksOf(state);
+        const current = list.find(taskId(task.id));
+        if (!current || JSON.stringify(current) !== JSON.stringify(task)) throw new Error('任务已变化，请重新核对。');
+        if (action === 'reschedule') {
+          current.position = nextPosition(list, current.termId, current.courseId, week.value);
+          current.week = week.value;
+          openWeeks.add(`${current.termId}/${current.courseId}/${current.week}`);
+        } else {
+          if (action === 'merge') {
+            const selected = candidates.find(item => item.id === target.value);
+            const fresh = list.find(taskId(target.value));
+            if (!selected || !fresh || JSON.stringify(selected) !== JSON.stringify(fresh)) {
+              throw new Error('合并目标已变化，请重新核对。');
+            }
+          }
+          current.reason = detail;
+          current.disposition = action === 'archive' ? 'archived' : 'merged';
+          if (action === 'merge') current.mergedInto = target.value;
+        }
+      }, `已${label}任务。`, false, { type: 'manual', action, reason: detail });
+      modal.close();
+    });
+  });
+}
+
+async function organizeTasks(courseId: string, week: string) {
+  if (!planning) return;
+  const termId = route.termId;
+  const group = tasksFor(data, termId, courseId, week);
+  const positions = organizedPositions(group);
+  if (positions.every(item => group.find(taskId(item.id))?.position === item.position)) {
+    notify('本周排序已经整理。');
+    return;
+  }
+  const preview = positions.map(item => {
+    const task = group.find(taskId(item.id))!;
+    return `${task.title}  ${task.position + 1} → ${item.position + 1}`;
+  }).join('\n');
+  if (!confirm('确认整理未完成任务的排序？\n\n' + preview)) return;
+  await commit(state => {
+    const fresh = tasksFor(state, termId, courseId, week);
+    if (JSON.stringify(fresh) !== JSON.stringify(group)) throw new Error('排序组已变化，请重新预览。');
+    for (const item of positions) fresh.find(taskId(item.id))!.position = item.position;
+  }, '本周排序已整理。', false, { type: 'manual', action: 'reorder' });
 }
 
 function normalizedTitle(value: string) {
@@ -822,6 +1109,29 @@ function normalizedTitle(value: string) {
 async function importHash(value: string) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function originalImportKeys(rows: HistoryRow[]) {
+  return new Set(rows.flatMap(row => row.initialTitleFingerprint && row.after
+    ? [prepOriginalWeek(row.after) + '\0' + row.initialTitleFingerprint] : []));
+}
+
+async function importFingerprints(titles: string[]) {
+  const unique = [...new Set(titles.filter(title => title.length <= 200))];
+  const fingerprints = new Map<string, string>();
+  for (let start = 0; start < unique.length && !blocked; start += 100) {
+    const batch = unique.slice(start, start + 100);
+    const { data: values, error } = await client().rpc('desk_prep_fingerprints', { titles: batch });
+    if (error) throw error;
+    if (!Array.isArray(values) || values.length !== batch.length) throw new Error('来源标题指纹响应异常。');
+    batch.forEach((title, index) => fingerprints.set(title, values[index]));
+  }
+  return fingerprints;
+}
+
+function sameCurrentImportTitle(task: PrepTask, termId: string, courseId: string, week: string, title: string) {
+  return task.termId === termId && task.courseId === courseId && task.week === week &&
+    normalizedTitle(task.title) === normalizedTitle(title);
 }
 
 async function deletedPrepIds() {
@@ -844,10 +1154,10 @@ async function analyzeImport(
   const hasHistory = existing.length > 0 || tasks.some(task => task.id.startsWith(prefix)) ||
     [...deleted].some(id => id.startsWith(prefix));
   const byId = new Map(tasks.map(task => [task.id, task]));
-  const fingerprint = new Map(existing.map(task => [
-    task.week + '\u0000' + normalizedTitle(task.title),
-    task,
-  ]));
+  const original = planning ? originalImportKeys(await historyRows({ termId, courseId }, planning)) : new Set<string>();
+  const fingerprints = planning ? await importFingerprints([
+    ...result.tasks.filter(task => task.generated).map(task => task.title), ...existing.map(task => task.title),
+  ]) : new Map<string, string>();
   const rows: ImportAnalysis[] = [];
   const seenIds = new Set<string>();
   const seenGeneratedTitles = new Set<string>();
@@ -856,8 +1166,12 @@ async function analyzeImport(
     const week = task.week <= 10_000 ? shiftDay(weekOne, (task.week - 1) * 7) : '';
     const missingId = task.generated;
     const sameId = byId.get(id);
-    const scope = week + '\u0000' + normalizedTitle(task.title);
-    const sameTitle = fingerprint.get(scope);
+    const fingerprint = fingerprints.get(task.title);
+    const scope = week + '\u0000' + (planning ? fingerprint : normalizedTitle(task.title));
+    const sameTitle = missingId && (existing.some(item => item.week === week &&
+      (planning ? fingerprint !== undefined && fingerprints.get(item.title) === fingerprint
+        : sameCurrentImportTitle(item, termId, courseId, week, task.title))) ||
+      (fingerprint && original.has(week + '\0' + fingerprint)));
     let state: ImportAnalysis['state'] = missingId && hasHistory ? 'select' : 'add';
     let reason = missingId
       ? hasHistory
@@ -1029,6 +1343,23 @@ async function openImportPreview(text: string, sourceFile: File) {
       let added = 0;
       let skipped = 0;
       let notesAttached = false;
+      const latestPlan = planning ? await repository!.prepStatus() : undefined;
+      const rollingImport = latestPlan?.protocol === 2;
+      const original = latestPlan?.protocol === 2
+        ? originalImportKeys(await historyRows({ termId: targetTermId, courseId: targetCourseId }, latestPlan))
+        : new Set<string>();
+      const fingerprints = rollingImport
+        ? await importFingerprints([
+          ...selectedRows.filter(row => row.missingId).map(row => row.task.title),
+          ...tasksOf(await repository!.read()).filter(task => task.termId === targetTermId &&
+            task.courseId === targetCourseId).map(task => task.title),
+        ])
+        : new Map<string, string>();
+      const known = new Set<string>();
+      for (const row of selectedRows) {
+        const fingerprint = fingerprints.get(row.task.title);
+        if (row.missingId && fingerprint && original.has(row.week + '\0' + fingerprint)) known.add(row.id);
+      }
       await commit(state => {
         const list = state.prepTasks ??= [];
         for (const row of selectedRows) {
@@ -1036,9 +1367,11 @@ async function openImportPreview(text: string, sourceFile: File) {
             skipped += 1;
             continue;
           }
-          if (row.missingId && list.some(task => task.termId === targetTermId &&
-            task.courseId === targetCourseId && task.week === row.week &&
-            normalizedTitle(task.title) === normalizedTitle(row.task.title))) {
+          const fingerprint = fingerprints.get(row.task.title);
+          if (row.missingId && (known.has(row.id) || list.some(task => rollingImport
+            ? task.termId === targetTermId && task.courseId === targetCourseId && task.week === row.week &&
+              fingerprint !== undefined && fingerprints.get(task.title) === fingerprint
+            : sameCurrentImportTitle(task, targetTermId, targetCourseId, row.week, row.task.title)))) {
             skipped += 1;
             continue;
           }
@@ -1057,7 +1390,7 @@ async function openImportPreview(text: string, sourceFile: File) {
           notesAttached = true;
           added += 1;
         }
-      }, () => `已导入 ${added} 项任务${skipped ? `，并发更新后跳过 ${skipped} 项` : ''}。`);
+      }, () => `已导入 ${added} 项任务${skipped ? `，并发更新后跳过 ${skipped} 项` : ''}。`, false, { type: 'import' });
       modal.close();
     });
   });
@@ -1142,11 +1475,15 @@ async function refresh() {
   const previous = data;
   try {
     const latest = await repository.read();
+    const nextPlan = await repository.prepStatus().catch(() => undefined);
     if (blocked || generation !== refreshGeneration || data !== previous || !interactionIsSafe()) {
       pendingRefresh = true;
       return;
     }
-    if (JSON.stringify(latest) !== JSON.stringify(data)) {
+    const changedPlan = nextPlan?.protocol === 2 && (!planning || nextPlan.week !== planning.week ||
+      nextPlan.upper !== planning.upper || nextPlan.stale !== planning.stale || nextPlan.writesEnabled !== planning.writesEnabled);
+    if (nextPlan?.protocol === 2) planning = nextPlan;
+    if (JSON.stringify(latest) !== JSON.stringify(data) || changedPlan) {
       data = latest;
       render();
     }
@@ -1161,6 +1498,8 @@ async function refresh() {
 function protectAuth() {
   if (blocked) return;
   blocked = true;
+  historyCache.clear();
+  planning = undefined;
   pendingRefresh = false;
   refreshGeneration += 1;
   repository?.close();
@@ -1263,7 +1602,7 @@ root.addEventListener('click', event => {
     );
   } else if (action === 'task-timer' && control instanceof HTMLButtonElement) {
     const task = tasksOf(data).find(taskId(id));
-    if (task && !task.done && !taskControlsBusy() && !blocked) void timerBar.start(control, task.courseId, task);
+    if (task && prepTaskIsActionable(task) && !taskControlsBusy() && !blocked) void timerBar.start(control, task.courseId, task);
   } else if (action === 'task-edit') {
     const task = tasksOf(data).find(taskId(id));
     if (task) openTaskDialog(task);
@@ -1274,6 +1613,11 @@ root.addEventListener('click', event => {
     void moveTask(id, -1).catch(report);
   } else if (action === 'task-down') {
     void moveTask(id, 1).catch(report);
+  } else if (action === 'task-organize') {
+    void organizeTasks(id, control.dataset.week ?? route.week).catch(report);
+  } else if (action === 'task-reschedule' || action === 'task-archive' || action === 'task-merge') {
+    const task = tasksOf(data).find(taskId(id));
+    if (task) openLifecycleDialog(task, action === 'task-reschedule' ? 'reschedule' : action === 'task-archive' ? 'archive' : 'merge');
   } else if (action === 'import-open' && !taskControlsBusy()) {
     root.querySelector<HTMLInputElement>('#prep-import-file')?.click();
   }
@@ -1321,6 +1665,8 @@ async function initialize() {
     });
     repository = await openCloudRepository();
     data = await repository.read();
+    const initialPlan = await repository.prepStatus().catch(() => undefined);
+    if (initialPlan?.protocol === 2) planning = initialPlan;
     timerBar = createTimerBar(root, content, {
       repository: () => repository,
       onChange: latest => {
