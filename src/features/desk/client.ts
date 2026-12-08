@@ -21,7 +21,9 @@ export function client() {
           (method === 'POST' || method === 'GET');
         const timeout = AbortSignal.timeout(transfer ? 300_000 : 15_000);
         const signal = init?.signal ?? request?.signal;
-        return fetch(input, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+        const dot = target.pathname.includes('/rest/v1/rpc/desk_dot_');
+        return fetch(input, { ...init, ...(dot ? { cache: 'no-store' } : {}),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       } } });
   }
   return instance;

@@ -11,6 +11,7 @@ import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
 import { academic, record } from './fixtures/academic.mjs';
 import { diff, materialize } from '../src/features/desk/entities.ts';
 import { testPrepBrowser, testRollingPrepBrowser } from './test-prep-browser.mjs';
+import { testDotBrowser } from './test-dot-browser.mjs';
 
 const database=await deskDatabase();
 await database.commit(userA,randomUUID(),diff([],academic().data));
@@ -109,6 +110,17 @@ const server=createServer(async(req,res)=>{
       req.setEncoding('utf8');
       let raw='';for await(const chunk of req)raw+=chunk;
       const input=raw?JSON.parse(raw):{};
+      if(url.pathname.endsWith('/desk_dot_read')) {
+        return send(200,(await database.as(id,'select public.desk_dot_read($1,$2,$3) as data',
+          [input.term_id,input.target_week,input.bind])).rows[0].data);
+      }
+      if(url.pathname.endsWith('/desk_dot_binding')) {
+        return send(200,(await database.as(id,'select public.desk_dot_binding($1) as data',[input.snapshot_id])).rows[0].data);
+      }
+      if(url.pathname.endsWith('/desk_dot_history')) {
+        return send(200,(await database.as(id,'select public.desk_dot_history($1,$2,$3,$4) as data',
+          [input.term_id,input.upper_seq,input.after_seq,input.after_item])).rows[0].data);
+      }
       if(url.pathname.endsWith('/desk_commit')) {
         if (synthetic.commit.delayMs) await delay(synthetic.commit.delayMs);
         if (synthetic.commit.failures) {
@@ -182,10 +194,12 @@ try {
   const contextB=await browser.newContext({baseURL:base});
   const a=await contextA.newPage(),b=await contextB.newPage();
   const errors=[];for(const page of [a,b]) {page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(12000);}
-  async function login(page,email='a@example.test',route='/desk/study/') {
+  async function login(page,email='a@example.test',route='/desk/study/', waitForSync = true) {
     await page.goto(route);await page.getByLabel('邮箱',{exact:true}).fill(email);
     await page.getByLabel('密码',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'登录',exact:true}).click();
-    try { await page.locator('[data-sync]').filter({hasText:'已同步'}).waitFor(); } catch (error) { console.log('LOGIN DEBUG',await page.locator('body').innerText(),errors); throw error; }
+    if (waitForSync) {
+      try { await page.locator('[data-sync]').filter({hasText:'已同步'}).waitFor(); } catch (error) { console.log('LOGIN DEBUG',await page.locator('body').innerText(),errors); throw error; }
+    }
   }
   const deskPath = '/desk/';
   const taskLink = page => page.getByRole('link', { name: '打开待办中心（新标签页）', exact: true });
@@ -436,6 +450,7 @@ try {
   console.log('Logout privacy, different-account cache isolation and mobile-width layout verified.');
   await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
   await testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy });
+  await testDotBrowser({ browser, devices, base, login });
 } finally {
   await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await database.db.close();
   if (legacyDir) await rm(legacyDir, { recursive: true, force: true });

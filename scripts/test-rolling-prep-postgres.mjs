@@ -125,6 +125,23 @@ try {
   assert.deepEqual(await counts(), before);
   console.log('Final graph failure rolled back both tasks, versions, events and receipts.');
 
+  await begin(a);
+  await begin(b);
+  const changed = change(third.id, 1, { ...third, title: 'Version for the atomic Dot observation' });
+  await v2(a, randomUUID(), [changed], [{ id: third.id, expected: 1, action: 'edit' }]);
+  const dotWaiting = b.query('select public.desk_dot_read(null,null,true) as observation');
+  await waitForB();
+  await a.query('commit');
+  const consistent = (await dotWaiting).rows[0].observation;
+  assert.equal(consistent.rows.find(row => row.id === third.id).payload.title, changed.payload.title);
+  const observedVersion = consistent.versions.find(row => row.id === third.id).version;
+  assert.equal(observedVersion,2);
+  await b.query('commit');
+  const { manifest } = (await observer.query('select manifest from desk_private.dot_snapshots where id=$1',
+    [consistent.snapshotId])).rows[0];
+  assert.equal(manifest.rows.find(row => row.id === third.id).version, observedVersion);
+  console.log('Dot read waited on a concurrent Prep write and bound the version shown in its business snapshot.');
+
   const academicUser = randomUUID();
   const academicTimer = rollingAcademicFixture();
   await observer.query('insert into auth.users values($1)', [academicUser]);
@@ -210,6 +227,54 @@ try {
   await a.query('commit');
   console.log('History 5,499 events cold: 55 calls / %s ms. Warm: 0 calls / %s ms. Increment: 1 call.',
     coldMs.toFixed(1), warmMs.toFixed(1));
+  await begin(a, userB);
+  const startDot = performance.now();
+  const { dot } = (await a.query('select public.desk_dot_read(null,null,true) as dot')).rows[0];
+  const dotMs = performance.now() - startDot;
+  assert.ok(dot.snapshotId && dot.historyStats.length === 4);
+  assert.equal(dot.rows.filter(row => row.kind === 'prepTasks').length, 500);
+  assert.ok(dot.historySummary.length < 30);
+  assert.equal(dot.upper, 5001);
+  await a.query('commit');
+  await begin(b, userA);
+  assert.equal((await b.query('select public.desk_dot_binding($1) as binding',[dot.snapshotId])).rows[0].binding,null);
+  await b.query('commit');
+  await begin(b, userB);
+  let cursor = { seq: 0, itemIndex: 0 };
+  let historyCount = 0;
+  for (;;) {
+    const { page } = (await b.query('select public.desk_dot_history($1,$2,$3,$4) as page',
+      [dot.termId, dot.upper, cursor.seq, cursor.itemIndex])).rows[0];
+    assert.equal(page.upper,dot.upper);
+    assert.ok(page.events.length<=100);
+    historyCount+=page.events.length;
+    cursor=page.events.at(-1);
+    if (!page.hasMore) break;
+  }
+  assert.equal(historyCount,5500);
+  await b.query('commit');
+  assert.deepEqual(await scaleBytes(), snapshot);
+  console.log('Dot default response: %d JSON bytes / %s ms with 500 tasks and 5,000 events. Full history: %d events in fixed pages.',
+    Buffer.byteLength(JSON.stringify(dot)),dotMs.toFixed(1),historyCount);
+  await observer.query(`
+    insert into public.desk_entities(user_id,kind,id,payload,ordinal,version,deleted)
+    select e.user_id,e.kind,'oversize-task-'||i,
+      jsonb_set(e.payload,'{id}',to_jsonb('oversize-task-'||i)),e.ordinal,1,false
+    from generate_series(1,6300) i
+    join public.desk_entities e on e.user_id=$1 and e.kind='prepTasks' and e.id='size-task-0'
+  `, [userB]);
+  await begin(b, userB);
+  const { overflow } = (await b.query('select public.desk_dot_read(null,null,true) as overflow')).rows[0];
+  assert.equal(overflow.tooLarge,true);
+  assert.equal(overflow.rows,undefined);
+  assert.equal(overflow.snapshotId,undefined);
+  const { page } = (await b.query('select public.desk_dot_history($1,$2,0,0) as page',
+    [overflow.termId,overflow.upper])).rows[0];
+  assert.equal(page.events.length,100);
+  await b.query('commit');
+  assert.equal((await observer.query('select count(*)::int as count from desk_private.dot_snapshots where user_id=$1',
+    [userB])).rows[0].count,1);
+  console.log('Dot snapshot over 64 MiB returned capacity status without a new binding. Fixed-bound history remained readable.');
 } finally {
   await Promise.allSettled(clients.map(client => client.end()));
   if (created) await admin.query('drop database ' + name);
