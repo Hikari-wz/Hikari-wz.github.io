@@ -56,24 +56,36 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
   const detail = find('[data-proposal-detail]');
   const feedback = find('[data-delivery-state]');
   const listButton = find<HTMLButtonElement>('[data-action=list-proposals]');
+  const previewButton = find<HTMLButtonElement>('[data-action=preview-proposal]');
   const recover = find<HTMLButtonElement>('[data-action=recover-dot]');
   let enabled: boolean | undefined;
   let busy = false;
   let revision = 0;
+  let actionSeq = 0;
+  let pendingSeq = 0;
   const bound = () => root.contains(raw);
-  async function pending() {
+  async function syncPending(showFeedback: boolean, expectedAction = actionSeq, expectedRevision = revision) {
+    const token = ++pendingSeq;
     const entry = await dot.pending();
+    if (token !== pendingSeq || expectedRevision !== revision || expectedAction !== actionSeq || !bound()) return;
     recover.hidden = !entry;
-    if (entry) feedback.textContent = (entry.receipt ? '服务器已提交，待复读' : '提交结果待查询') + ' · ' + entry.command.type + ' · ' + entry.id;
+    if (showFeedback && entry) {
+      feedback.textContent = (entry.receipt ? '服务器已提交，待复读' : '提交结果待查询') + ' · ' + entry.command.type + ' · ' + entry.id;
+    }
   }
   async function run(task: () => Promise<void>) {
     if (busy || !bound()) return;
+    const seq = ++actionSeq;
+    const epoch = revision;
     busy = true;
+    let failure: unknown;
     try { await task(); }
-    catch (error) {
-      if (bound()) feedback.textContent = error instanceof Error ? error.message : '读取失败，请重试。';
-      if (bound()) recover.hidden = !(await dot.pending().catch(() => null));
-    } finally { busy = false; }
+    catch (error) { failure = error; }
+    finally { busy = false; }
+    if (failure !== undefined && seq === actionSeq && epoch === revision && bound()) {
+      feedback.textContent = failure instanceof Error ? failure.message : '读取失败，请重试。';
+      void syncPending(false, seq, epoch).catch(() => {});
+    }
   }
   function button(label:string, action:string, task:()=>Promise<void>) {
     const node = el('button',label);
@@ -90,6 +102,8 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     if (!bound()) return;
     await refresh();
     if (!bound()) return;
+    actionSeq++;
+    pendingSeq++;
     feedback.textContent = '已核对云端回执 ' + receipt.operationId + ' · ' + statuses[receipt.status] + ' · ' + receipt.acceptedAt;
     recover.hidden = true;
     renderDetail(record);
@@ -127,7 +141,9 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     } else {
       const target = el('div');
       detail.append(button('预览撤销','preview-undo',async () => {
+        const epoch = revision;
         const plan = await dot.read('desk_dot_undo_preview',{proposal_id:ids.proposalId});
+        if (epoch !== revision || !bound() || !target.isConnected) return;
         target.replaceChildren(fields(plan.canUndo ? '将恢复的字段' : '无法安全撤销',plan.canUndo ? plan.items : plan.conflicts));
         (target.firstChild as HTMLDetailsElement).open = true;
         if (plan.canUndo) target.append(button('确认整批撤销','undo-proposal',async () =>
@@ -147,7 +163,7 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
       const li = el('li');
       li.append(button(statuses[row.status] + ' · ' + row.summary,'open-proposal',async () => {
         const record = await dot.read('desk_dot_proposal',{proposal_id:row.proposalId});
-        if (epoch === revision && record) renderDetail(record);
+        if (epoch === revision && bound() && record) renderDetail(record);
       }));
       rows.append(li);
     }
@@ -164,15 +180,35 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     raw.focus();
   };
   raw.oninput = () => preview.replaceChildren();
-  file.onchange = () => void run(async () => {
-    const blob = file.files?.[0];
-    if (!blob) return;
-    preview.replaceChildren();
-    if (blob.size > DOT_PROPOSAL_MAX_BYTES) throw new Error('文件超过 256 KiB。');
-    raw.value = new TextDecoder('utf-8',{fatal:true}).decode(await blob.arrayBuffer());
-    raw.focus();
-  });
-  find('[data-action=preview-proposal]').onclick = () => void run(async () => {
+  file.onchange = () => {
+    if (!bound()) return;
+    if (busy) {
+      file.value = '';
+      feedback.textContent = '当前操作尚未完成，请稍后重新选择文件。';
+      return;
+    }
+    void run(async () => {
+      const blob = file.files?.[0];
+      if (!blob) return;
+      previewButton.disabled = true;
+      try {
+        preview.replaceChildren();
+        if (blob.size > DOT_PROPOSAL_MAX_BYTES) throw new Error('文件超过 256 KiB。');
+        let decoded: string;
+        try {
+          decoded = new TextDecoder('utf-8', { fatal: true }).decode(await blob.arrayBuffer());
+        } catch {
+          throw new Error('文件不是有效的 UTF-8 编码，请检查后重新选择。');
+        }
+        raw.value = decoded;
+        raw.focus();
+      } finally {
+        file.value = '';
+        previewButton.disabled = false;
+      }
+    });
+  };
+  previewButton.onclick = () => void run(async () => {
     const input = raw.value;
     preview.replaceChildren();
     const parsed = validateProposalEnvelope(input);
@@ -204,13 +240,13 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
   recover.onclick = () => void run(async () => confirmed(await dot.recover()));
   return {
     access(value: boolean | undefined) {
-      enabled = value; revision++;
+      enabled = value; revision++; actionSeq++;
       controls.hidden = value !== true;
       listButton.hidden = value === undefined;
       preview.replaceChildren(); history.replaceChildren(); detail.replaceChildren();
       state.textContent = value === true ? '共用登录账户。保存后由所有者审核，批准时整批执行。' :
         value === false ? '提案写入已暂停，可读取操作历史。' : '当前云端状态尚未确认或数据库尚未支持提案。';
-      void pending().catch(() => {});
+      void syncPending(true, actionSeq, revision).catch(() => {});
     },
   };
 }

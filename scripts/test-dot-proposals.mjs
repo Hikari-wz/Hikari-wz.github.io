@@ -275,6 +275,8 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
     const initialEstimates = { 'math-past': 60, 'math-cur': 60, 'math-next-a': 50, 'math-next-b': 50, 'en-cur': 45 };
     for (const u of [userA, userB]) {
       await fixture.db.query('select desk_private.enable_rolling_prep($1)', [u]);
+      const defaultRead = (await fixture.as(u, 'select public.desk_dot_read($1,$2,$3) as r', [null, null, false])).rows[0].r;
+      assert.equal(defaultRead.dotWritesEnabled, false);
       await fixture.db.query('select desk_private.set_dot_proposal_writes($1,true)', [u]);
       const r0 = await fixture.snapshot(u);
       const d0 = materialize(r0);
@@ -569,8 +571,11 @@ test('Sunday 21:00 -> Monday 08:00 cross-week approval, 3/5 early rollover histo
 
     const test4Estimates = { 'w-open-4': 40, 'w-open-5': 50, 'c1-collide': 30, 'c1-other': 45 };
     // User A tests Sunday 21:30 early approval (3/5 preserved); User B tests Sunday 21:00 save -> Monday 08:00 cross-week approval + full 6-op undo!
+    let userBV1OpId;
     for (const u of [userA, userB]) {
-      await fixture.commit(u, randomUUID(), diff([], data));
+      const v1OpId = randomUUID();
+      if (u === userB) userBV1OpId = v1OpId;
+      await fixture.commit(u, v1OpId, diff([], data));
       await fixture.db.query('select desk_private.enable_rolling_prep($1)', [u]);
       await fixture.db.query('select desk_private.set_dot_proposal_writes($1,true)', [u]);
       const r0 = await fixture.snapshot(u);
@@ -825,10 +830,43 @@ test('Sunday 21:00 -> Monday 08:00 cross-week approval, 3/5 early rollover histo
     const studyRows = await fixture.snapshot(userB);
     const studyData = materialize(studyRows);
     studyData.sessions.push(record('paused-study-ok', 'school-0', 25, targetWeek));
+    const studyOpId = randomUUID();
     await fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
-      randomUUID(), JSON.stringify(diff(studyRows, studyData)), JSON.stringify({ type: 'business' }),
+      studyOpId, JSON.stringify(diff(studyRows, studyData)), JSON.stringify({ type: 'business' }),
     ]);
     assert.ok(materialize(await fixture.snapshot(userB)).sessions.some(s => s.id === 'paused-study-ok'));
+    // Cross-protocol operation_id reuse is rejected with exact protocol/request mismatch messages.
+    const validReuseRows = await fixture.snapshot(userB);
+    const validReuseData = materialize(validReuseRows);
+    validReuseData.sessions.push(record('reuse-check-study', 'school-0', 15, targetWeek));
+    await assert.rejects(
+      fixture.as(userB, 'select public.desk_commit_v2($1,$2,$3)', [
+        applyOpId, JSON.stringify(diff(validReuseRows, validReuseData)), JSON.stringify({ type: 'business' }),
+      ]),
+      { code: '22023', message: /Operation ID reused|different/i },
+    );
+    await assert.rejects(
+      cmdRpc(userB, studyOpId, { type: 'reject', proposalId: propB, expectedVersion: 3, reason: '跨协议重用' }),
+      { code: '22023', message: /Operation ID reused with a different request/ },
+    );
+    await assert.rejects(
+      cmdRpc(userB, userBV1OpId, { type: 'reject', proposalId: propB, expectedVersion: 3, reason: '复用v1操作ID' }),
+      { code: '22023', message: /Operation ID belongs to protocol v1/ },
+    );
+    // Legacy snapshot manifest missing frozen load/session fields is rejected without live backfill.
+    const legacySnap = await readDot(userB, true);
+    await fixture.db.query(
+      "update desk_private.dot_snapshots set manifest = manifest - 'recordedSchool' - 'weekLoads' where id = $1",
+      [legacySnap.snapshotId],
+    );
+    const legacyProposal = JSON.stringify(baseEnvelope(
+      [{ action: 'edit', taskId: 'b-task-1', fields: { title: '旧快照降级检查' }, reason: '测试' }],
+      { termId: term.id, targetWeek, snapshotId: legacySnap.snapshotId, proposalId: randomUUID() },
+    ));
+    await assert.rejects(
+      fixture.as(userB, 'select public.desk_dot_preview($1) as r', [legacyProposal]),
+      { code: '22023', detail: 'DOT_SNAPSHOT_SCOPE' },
+    );
   } finally {
     await fixture.db.close();
   }
