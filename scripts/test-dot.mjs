@@ -19,7 +19,11 @@ test('Dot SQL and browser redact the same free-text spans and preserve surroundi
       ['复习HTTPS://example.test/path\u3000保留正文', `复习${hidden}\u3000保留正文`],
       ['凭据Bearer\u00a0synthetic.token==，继续', `凭据${hidden}，继续`],
       ['示例eyJsynthetic.demo.signature；ghp_synthetic', `示例${hidden}；${hidden}`],
+      ['凭据 sb_secret_synthetic_key 与 github_pat_synthetic123 和 sk-synthetic99', `凭据 ${hidden} 与 ${hidden} 和 ${hidden}`],
       ["保留普通文本、don't 和 task_sk-example", "保留普通文本、don't 和 task_sk-example"],
+      // Heuristic boundary: plain-text passwords, emails, and unprefixed keys are NOT automatically redacted.
+      ['启发式边界：密码 SyntheticPass123、邮箱 test@example.test、密钥 AKIAEXAMPLEKEY123456',
+        '启发式边界：密码 SyntheticPass123、邮箱 test@example.test、密钥 AKIAEXAMPLEKEY123456'],
       ['x'.repeat(10_000), 'x'.repeat(10_000)],
     ];
     const input = samples.map(([plain]) => plain);
@@ -135,8 +139,11 @@ test('Dot v2 uses one server observation, freezes a term-scoped manifest, and is
     assert.equal(fast.study.weeks.find(item => item.week === week).actual[0], 27);
     assert.equal(fast.study.weeks.find(item => item.week === shiftDay(week,-7)).available, 0);
     assert.equal(fast.study.weeks.find(item => item.week === shiftDay(week,-14)).available, null);
-    assert.match(dotJson(fast), /合成资料/);
-    assert.doesNotMatch(JSON.stringify(observation) + dotJson(fast), /synthetic-private|\/signed\?/);
+    const typicalJson = dotJson(fast);
+    assert.match(typicalJson, /合成资料/);
+    assert.doesNotMatch(JSON.stringify(observation) + typicalJson, /synthetic-private|\/signed\?/);
+    console.log('Dot 4-course x 8-week typical snapshot: %d UTF-8 JSON bytes (%d tasks, %d weeks).',
+      Buffer.byteLength(typicalJson, 'utf8'), fast.prep.tasks.length, fast.study.weeks.length);
     assert.equal(fast.academic.results.find(item => item.id === 'dot-score').value, 0);
     assert.equal(fast.academic.results.find(item => item.id === 'dot-hinted').independent, false);
     const draft = dotSnapshot({ state: 'offline', projection: materialize(before), pendingCount: 2 }, null, null, serverAt);

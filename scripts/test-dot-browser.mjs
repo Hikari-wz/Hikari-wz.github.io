@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { diff, materialize } from '../src/features/desk/entities.ts';
 
-export async function testDotBrowser({ browser, devices, base, login }) {
+export async function testDotBrowser({ browser, devices, base, login, database, userA }) {
   const context = await browser.newContext({ baseURL: base, viewport: { width: 1366, height: 900 }, acceptDownloads: true });
   const mobile = await browser.newContext({ ...devices['iPhone 13'], baseURL: base });
   const first = await context.newPage();
@@ -77,6 +79,12 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     assert.equal(await first.locator('[data-task-id]').count(),0);
     await login(first,'a@example.test',dotRoute,false);
     await ready(first);
+    const helpLink = first.locator('[data-dot-help]');
+    assert.match(await helpLink.getAttribute('href'), /docs\/DOT_WORKFLOW\.md$/);
+    assert.equal(await helpLink.getAttribute('rel'), 'noopener noreferrer');
+    await helpLink.focus();
+    assert.equal(await helpLink.evaluate(el => document.activeElement === el), true);
+    assert.equal(await first.locator('[data-dot-summary] details[open]').count(), 0);
     const unbound = await json(first);
     assert.equal(unbound.revision.snapshotId,null);
     assert.equal(unbound.schemaVersion,1);
@@ -285,15 +293,73 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await second.locator('[data-delivery-state]').filter({hasText:'已拒绝'}).waitFor();
     assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title,
       original.prep.tasks.find(t => t.id==='rolling-target').title);
-    console.log('Dot proposal template, file, frozen binding, second-device approval/reject, lost response/readback recovery and undo verified.');
+
+    // Conflict -> stale detection -> refresh & re-bind -> re-draft with long unspaced text -> approve on second device.
+    const conflictProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
+      termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成冲突待重拟提案',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{title:'冲突前草拟标题'},reason:'合成冲突测试'}]};
+    await input.fill(JSON.stringify(conflictProposal));
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').click();
+    await first.locator('[data-proposal-detail]').filter({hasText:'合成冲突待重拟提案'}).waitFor();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    const beforeConflictRows = await database.snapshot(userA);
+    const conflictNext = materialize(beforeConflictRows);
+    const conflictTask = conflictNext.prepTasks.find(t => t.id === 'rolling-target');
+    conflictTask.title = '外部并发编辑后的合成标题';
+    const conflictDiff = diff(beforeConflictRows, conflictNext);
+    await database.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(conflictDiff), JSON.stringify({ type: 'manual', actions: [
+        { id: conflictDiff[0].id, expected: conflictDiff[0].expected, action: 'edit' },
+      ] }),
+    ]);
+    await button(second,'list-proposals').click();
+    await second.getByRole('button',{name:'待审核 · 合成冲突待重拟提案',exact:true}).click();
+    await second.locator('[data-proposal-detail]').filter({hasText:'规划依据已改变，请刷新并新建提案'}).waitFor();
+    assert.equal(await button(second,'apply-proposal').count(), 0);
+    first.once('dialog', d => d.accept());
+    await button(first,'bind').click();
+    await ready(first);
+    const rebound = await json(first);
+    assert.ok(rebound.revision.snapshotId && rebound.revision.snapshotId !== freshOriginal.revision.snapshotId);
+    const longTitle = '合成长标题_LongUnspacedIdentifier_20261208_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789';
+    const redraft = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:rebound.revision.snapshotId,
+      termId:rebound.termId,targetWeek:rebound.targetWeek,summary:'合成冲突重拟并批准',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{title:longTitle,notes:'长说明验证_'.repeat(24)},reason:'冲突后基于新基线重拟'}]};
+    await input.fill(JSON.stringify(redraft));
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').click();
+    await first.locator('[data-proposal-detail]').filter({hasText:'合成冲突重拟并批准'}).waitFor();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    await button(second,'list-proposals').click();
+    await second.getByRole('button',{name:'待审核 · 合成冲突重拟并批准',exact:true}).click();
+    await button(second,'apply-proposal').waitFor();
+    second.once('dialog', d => d.accept());
+    await button(second,'apply-proposal').click();
+    await second.locator('[data-proposal-detail]').filter({hasText:'已执行'}).waitFor();
+    await second.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title, longTitle);
+    console.log('Dot proposal template, file, frozen binding, second-device approval/reject, conflict redraft, lost response/readback recovery and undo verified.');
+
     if (artifactDir) await mkdir(artifactDir,{recursive:true});
-    for (const [name,page] of [['desktop',first],['mobile',second]]) {
-      for (const theme of ['light','dark']) {
+    const layoutChecks = [
+      ['desktop', first, { width: 1366, height: 900 }],
+      ['tablet', first, { width: 768, height: 1024 }],
+      ['mobile-320', second, { width: 320, height: 568 }],
+    ];
+    for (const [name, page, viewport] of layoutChecks) {
+      await page.setViewportSize(viewport);
+      for (const theme of ['light', 'dark', 'system']) {
         await page.getByLabel('主题偏好').selectOption(theme);
-        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        if (artifactDir) await page.screenshot({path:join(artifactDir,`dot-${name}-${theme}.jpg`),fullPage:true,quality:80});
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+          `Horizontal overflow at ${name} (${viewport.width}px) in ${theme} theme`);
+        if (artifactDir && (theme !== 'system' || name === 'mobile-320')) {
+          await page.screenshot({path:join(artifactDir,`dot-${name}-${theme}.jpg`),fullPage:true,quality:80});
+        }
       }
     }
+    await first.setViewportSize({ width: 1366, height: 900 });
+    await second.setViewportSize(devices['iPhone 13'].viewport);
     // Probe 3: in-flight async operation started before refresh() must not pollute post-refresh feedback.
     let releaseStaleList;
     let listInFlight;
