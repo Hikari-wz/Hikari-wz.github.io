@@ -1,6 +1,8 @@
 import type { CloudRepository } from '../desk/repository.ts';
+import { equal, materialize } from '../desk/entities.ts';
+import type { Binding, Observation } from './snapshot.ts';
 import type { DotCommand } from './commands.ts';
-import { DOT_PROPOSAL_MAX_BYTES, validateProposalEnvelope, type ProposalPreview } from './proposal.ts';
+import { DOT_PROPOSAL_MAX_BYTES, simulateDotProposal, validateProposalEnvelope, type ProposalPreview } from './proposal.ts';
 
 const statuses: Record<string,string> = { pending: '待审核', rejected: '已拒绝', applied: '已执行', undone: '已撤销' };
 const actions = { reschedule:'改期', create:'新增', edit:'编辑', merge:'合并', archive:'归档', reorder:'排序' };
@@ -20,21 +22,30 @@ function showPreview(preview: ProposalPreview) {
   const items = el('ol');
   for (const item of preview.items) {
     const row = el('li', actions[item.action] + ' · ' + item.taskIds.join('、') + ' · ' + item.reason);
+    if (item.classification) row.append(el('p',(item.classification === 'carryover' ? '结转' : '延期') +
+      ' · ' + item.fromWeek + ' → ' + item.toWeek + ' · 生效周 ' + item.effectiveWeek));
     row.append(fields('调整前后', {调整前:item.before, 调整后:item.after}));
     items.append(row);
   }
   box.append(items);
   for (const week of preview.load) {
-    box.append(el('p', week.week + ' · 待执行估时 ' + week.after.estimatedMinutes + ' 分钟 · 缺估时 ' +
-      week.after.unestimatedCount + ' 项 · 校内剩余 ' + (week.schoolRemaining ?? '未知') + ' 分钟'),
-      fields('课程负荷与取舍',week.courses));
+    const load = el('details');
+    load.append(el('summary','各课程估时与预算'));
+    for (const course of week.courses) {
+      load.append(el('p',course.courseId + ' · 待办估时 ' + course.before.estimatedMinutes + ' → ' +
+        course.after.estimatedMinutes + ' 分钟 · 未估 ' + course.after.unestimatedCount + ' 项 · 分配 ' +
+        (course.courseBudget ?? '未知') + ' 分钟 · 剩余 ' + (course.courseRemaining ?? '未知') + ' 分钟'));
+      if (course.tradeoffTaskIds.length) load.append(el('p','需取舍任务 ' + course.tradeoffTaskIds.join('、')));
+    }
+    box.append(el('p', week.week + ' · 待执行估时 ' + week.before.estimatedMinutes + ' → ' + week.after.estimatedMinutes +
+      ' 分钟 · 缺估时 ' + week.after.unestimatedCount + ' 项 · 校内剩余 ' + (week.schoolRemaining ?? '未知') + ' 分钟'),load);
   }
   for (const note of [...preview.risks,...preview.unknowns]) box.append(el('p',note));
   if (preview.groupOrders.length) box.append(fields('调整前后组内顺序',preview.groupOrders));
   return box;
 }
 export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
-  binding: () => string | false | undefined, refresh: () => Promise<void>) {
+  binding: () => Binding | false | undefined, observation: () => Observation | null, refresh: () => Promise<void>) {
   const find = <T extends HTMLElement>(selector:string) => root.querySelector<T>(selector)!;
   const state = find('[data-plan-state]');
   const controls = find<HTMLFieldSetElement>('[data-plan-controls]');
@@ -143,6 +154,15 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     history.append(rows.children.length ? rows : el('p','暂无云端提案。'));
     if (page.hasMore) history.append(button('下一页','more-proposals',() => list(page.nextBeforeSeq)));
   }
+  find('[data-action=proposal-template]').onclick = () => {
+    const original = binding();
+    if (!original) { state.textContent = '请先在学习快照中开始规划，再生成模板。'; return; }
+    if (raw.value.trim() && !confirm('替换当前提案草稿？')) return;
+    raw.value = JSON.stringify({schemaVersion:1, proposalId:crypto.randomUUID(),termId:original.termId,
+      targetWeek:original.targetWeek,snapshotId:original.snapshotId,summary:'',operations:[]},null,2);
+    preview.replaceChildren();
+    raw.focus();
+  };
   raw.oninput = () => preview.replaceChildren();
   file.onchange = () => void run(async () => {
     const blob = file.files?.[0];
@@ -158,11 +178,22 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     const parsed = validateProposalEnvelope(input);
     if (!parsed.ok) { preview.append(el('pre',parsed.issues.map(i => i.path + ' · ' + i.message).join('\n'))); return; }
     const original = binding();
-    if (original === false || (original && original !== parsed.proposal.snapshotId)) throw new Error('提案与当前绑定的原始 snapshotId 不一致。');
+    if (original === false || (original && original.snapshotId !== parsed.proposal.snapshotId)) throw new Error('提案与当前绑定的原始 snapshotId 不一致。');
     const epoch = revision;
     const result = await dot.read('desk_dot_preview',{proposal_json:input});
     if (epoch !== revision || input !== raw.value) return;
     if (!result.ok) { preview.append(el('pre',JSON.stringify(result.conflicts,null,2))); return; }
+    const source = observation();
+    if (source?.snapshotId && source.termId) {
+      const simulation = simulateDotProposal(parsed.proposal, materialize(source.rows), {
+        snapshotId:source.snapshotId, termId:source.termId, targetWeek:source.targetWeek,
+        currentWeek:source.week, timezone:source.timezone, asOfMs:Date.parse(source.serverNow),
+      });
+      if (!simulation.ok) throw new Error(simulation.issues.map(i => i.path + ' · ' + i.message).join('\n'));
+      const effectsById = (effects: typeof simulation.effects) =>
+        Object.fromEntries(effects.tasks.map(task => [task.id,task]));
+      if (!equal(effectsById(simulation.effects),effectsById(result.effects))) throw new Error('原快照模拟与云端业务差异不一致，请重新规划。');
+    }
     preview.append(showPreview(result.preview));
     if (enabled && result.dotWritesEnabled) preview.append(button('保存为云端待审核提案','save-proposal',async () => {
       if (epoch !== revision || input !== raw.value) throw new Error('输入或观察已改变，请重新预览。');

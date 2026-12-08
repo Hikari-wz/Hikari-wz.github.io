@@ -65,6 +65,7 @@ async function mount(root: HTMLElement) {
   let busy = false;
   let repository: Awaited<ReturnType<typeof openCloudRepository>> | undefined;
   let binding: Binding | null = null;
+  let boundObservation: Observation | null = null;
   let bound: DotSnapshot | null = null;
   let current: DotSnapshot | null = null;
   let panel: ReturnType<typeof proposalPanel> | undefined;
@@ -79,6 +80,7 @@ async function mount(root: HTMLElement) {
     ended = true;
     repository?.close();
     if (removeBinding && account) saveBinding();
+    boundObservation = null;
     binding = bound = current = null;
     textarea.value = '';
     content.replaceChildren();
@@ -310,11 +312,12 @@ async function mount(root: HTMLElement) {
         binding = { snapshotId: observation.snapshotId, termId: observation.termId, targetWeek: observation.targetWeek,
           observedAt: new Date(observation.serverNow).toISOString(), expiresAt: new Date(observation.expiresAt).toISOString() };
         bound = current;
+        boundObservation = observation;
         failedBinding = false;
         saveBinding(binding.snapshotId);
       }
       if (binding && observation && Date.parse(binding.expiresAt) <= Date.parse(observation.serverNow)) {
-        binding = bound = null;
+        binding = bound = boundObservation = null;
         failedBinding = true;
         saveBinding();
       }
@@ -372,7 +375,7 @@ async function mount(root: HTMLElement) {
     window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
     window.addEventListener('online', () => { if (!ended && !busy) void refresh(); });
     repository = await openCloudRepository();
-    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding?.snapshotId, () => refresh());
+    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding ?? undefined, () => boundObservation, () => refresh());
     let id: string | null = null;
     try { id = sessionStorage.getItem(storageKey()); } catch { /* Snapshot binding remains in memory. */ }
     if (id) {

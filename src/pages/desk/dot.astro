@@ -40,6 +40,7 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
         <p data-plan-state>读取已确认的云端快照后可查看计划调整。</p>
         <fieldset data-plan-controls hidden>
           <legend>提交待审核提案</legend>
+          <button type="button" class="study-action" data-action="proposal-template">生成原快照模板</button>
           <label class="study-field">提案 JSON<textarea data-proposal-input rows="7"></textarea></label>
           <label class="study-field">导入 UTF-8 JSON（最多 256 KiB）<input type="file" accept=".json,application/json" data-proposal-file /></label>
           <button type="button" class="study-action" data-action="preview-proposal">预览计划调整</button>

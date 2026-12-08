@@ -246,7 +246,7 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
     const { sundayAt, pastWeek, currentWeek, targetWeek, futureWeek } = computeFutureFixtureWeeks();
     const { data, term } = academic();
     term.from = shiftDay(currentWeek, -35);
-    term.through = shiftDay(currentWeek, 49);
+    term.through = shiftDay(currentWeek, 63);
     const savedPlan = plan(data, 400);
     savedPlan.week = targetWeek;
     savedPlan.budget = calculateBudget(targetWeek, savedPlan.minutes, savedPlan.beforeExam, data.exams, data.settings);
@@ -275,6 +275,7 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
     const initialEstimates = { 'math-past': 60, 'math-cur': 60, 'math-next-a': 50, 'math-next-b': 50, 'en-cur': 45 };
     for (const u of [userA, userB]) {
       await fixture.db.query('select desk_private.enable_rolling_prep($1)', [u]);
+      await fixture.db.query('select desk_private.set_dot_proposal_writes($1,true)', [u]);
       const r0 = await fixture.snapshot(u);
       const d0 = materialize(r0);
       for (const [tid, mins] of Object.entries(initialEstimates)) {
@@ -305,6 +306,8 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
       { code: '22023' },
     );
 
+    assert.deepEqual(await fixture.snapshot(userA), snapBefore);
+
     const readDot = async (u, bind = false, tId = null, wk = null) =>
       (await fixture.as(u, 'select public.desk_dot_read($1,$2,$3) as r', [tId, wk, bind])).rows[0].r;
     const previewRpc = async (u, raw) =>
@@ -318,6 +321,17 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
     assert.ok(obs.snapshotId);
     // Ordinary refresh never swaps or mutates original snapshotId.
     assert.equal((await readDot(userA, false, term.id, targetWeek)).snapshotId, null);
+
+    const matrix = baseEnvelope(Array.from({length:32}, (_, i) => ({
+      action:'create', taskId:randomUUID(), courseId:term.courses[i % 4].subjectId,
+      week:shiftDay(targetWeek, 7 * Math.floor(i / 4)), title:'合成任务 ' + i, reason:'八周计划',
+    })), {termId:term.id,targetWeek,snapshotId:obs.snapshotId,proposalId:randomUUID()});
+    const bulk = JSON.stringify(matrix);
+    assert.equal(validateProposalEnvelope(bulk).ok,true);
+    const matrixPreview = await previewRpc(userA,bulk);
+    assert.equal(matrixPreview.preview.affectedCourseIds.length,4);
+    assert.equal(matrixPreview.preview.affectedWeeks.length,8);
+    assert.equal(matrixPreview.effects.tasks.length,32);
 
     // Server whitelist rejections (table-driven).
     const badPayloads = [
@@ -390,6 +404,10 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
     const saved = await cmdRpc(userA, saveOpId, { type: 'save', proposalJson: validJson, expectedEffects: serverPrev.effects });
     assert.equal(saved.status, 'pending');
     assert.deepEqual(await fixture.snapshot(userA), beforeSaveRows);
+    await assert.rejects(cmdRpc(userA,saveOpId,{type:'save',proposalJson:validJson,expectedEffects:{tasks:[]}}),{code:'22023'});
+    assert.equal(await detailRpc(userB,validProposalId),null);
+    const foreignReceipt = (await fixture.as(userB,'select public.desk_dot_receipt($1) as r',[saveOpId])).rows[0].r;
+    assert.equal(foreignReceipt.found,false);
     // Same proposalId + identical canonical content is idempotent; different content with same proposalId rejects.
     assert.equal((await cmdRpc(userA, randomUUID(), { type: 'save', proposalJson: validJson })).idempotentReplay, true);
     await assert.rejects(
@@ -504,6 +522,11 @@ test('SQL security rollback suite, server whitelist table, snapshot scope, and c
           randomUUID(), JSON.stringify(diff(curRows, curData)), JSON.stringify({ type: 'business' }),
         ]);
       }
+      if (scenario === 'sessionOverload') {
+        // Saving another proposal bound to the old observation also sees the budget conflict.
+        const fromSunday = JSON.stringify({...JSON.parse(pjson), proposalId:randomUUID()});
+        await assert.rejects(cmdRpc(userA,randomUUID(),{type:'save',proposalJson:fromSunday}),{code:'40001'});
+      }
       const review = await detailRpc(userA, pid);
       assert.equal(review.stale, true, scenario);
       if (scenario === 'sessionOverload') {
@@ -549,6 +572,7 @@ test('Sunday 21:00 -> Monday 08:00 cross-week approval, 3/5 early rollover histo
     for (const u of [userA, userB]) {
       await fixture.commit(u, randomUUID(), diff([], data));
       await fixture.db.query('select desk_private.enable_rolling_prep($1)', [u]);
+      await fixture.db.query('select desk_private.set_dot_proposal_writes($1,true)', [u]);
       const r0 = await fixture.snapshot(u);
       const d0 = materialize(r0);
       for (const [tid, mins] of Object.entries(test4Estimates)) {

@@ -1,3 +1,4 @@
+import { equal } from '../desk/entities.ts';
 import { client } from '../desk/client.ts';
 import { dotDeliveryRead, dotDeliveryWrite, exclusive } from '../desk/cache.ts';
 import type { ProposalEffects } from './proposal.ts';
@@ -25,12 +26,12 @@ export function dotCommands(user: string, check: () => Promise<void>, drain: () 
   }
   async function deliver(entry: DotDelivery, recovering: boolean) {
     const { id, command } = entry;
-    let receipt = entry.receipt;
-    if (!receipt) {
+    let receipt: DotReceipt;
+    {
       if (recovering) {
         // A known receipt is still replayed: the handler verifies the complete canonical request.
         const lookup = await rpc('desk_dot_receipt', {operation_id: id});
-        if (lookup?.operationId !== id || typeof lookup.found !== 'boolean') throw new Error('无法核对原命令。');
+        if (lookup?.operationId !== id || typeof lookup.found !== 'boolean' || (entry.receipt && !lookup.found)) throw new Error('无法核对原命令。');
       }
       try {
         const result = await rpc('desk_dot_command', {operation_id: id, command});
@@ -49,11 +50,11 @@ export function dotCommands(user: string, check: () => Promise<void>, drain: () 
     }
     try {
       const detail = await rpc('desk_dot_proposal', {proposal_id: receipt.proposalId});
-      if (detail?.proposalId !== receipt.proposalId || detail.version < receipt.version ||
+      if (detail?.proposalId !== receipt.proposalId || !Number.isSafeInteger(detail.version) || detail.version < receipt.version ||
         (detail.version === receipt.version && detail.status !== receipt.status)) throw new Error();
       if (receipt.eventSeq !== undefined) {
         const event = receipt.type === 'undo' ? detail.undoneResult : detail.appliedResult;
-        if (event?.eventSeq !== receipt.eventSeq || event.operationId !== id) throw new Error();
+        if (event?.eventSeq !== receipt.eventSeq || event.operationId !== id || !equal(receipt.postVersions,event.postVersions)) throw new Error();
       }
       await dotDeliveryWrite(user, null);
       return { receipt, detail };

@@ -461,6 +461,7 @@ try {
   console.log('Logout privacy, different-account cache isolation and mobile-width layout verified.');
   await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
   await testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy });
+  await database.db.query('select desk_private.set_dot_proposal_writes($1,true)',[userA]);
   await testDotBrowser({ browser, devices, base, login });
 } finally {
   await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await database.db.close();

@@ -80,7 +80,7 @@ do $$ begin
     raise exception 'Dot parser helper unexpectedly executable';
   exception when insufficient_privilege then null; end;
   begin
-    perform desk_private.dot_crop_read_set(current_setting('desk_test.user_a')::uuid,'{}'::jsonb,'{}'::jsonb);
+    perform desk_private.dot_crop_read_set('{}'::jsonb,'{}'::jsonb);
     raise exception 'Dot read-set helper unexpectedly executable';
   exception when insufficient_privilege then null; end;
   begin

@@ -60,6 +60,7 @@ try {
   await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], data))]);
   await a.query('commit');
   await observer.query('select desk_private.enable_rolling_prep($1)', [userA]);
+  await observer.query('select desk_private.set_dot_proposal_writes($1,true)', [userA]);
   const [pidA, pidB] = await Promise.all([a, b].map(async client =>
     (await client.query('select pg_backend_pid() as pid')).rows[0].pid));
   assert.notEqual(pidA, pidB);
@@ -220,6 +221,27 @@ try {
   assert.equal(+restored.receipts, +appliedState.receipts + 1);
   console.log('Dot final-event rollback, competing approvals and identical undo UUID replay passed.');
 
+  // Bind again after compensation, then race an ordinary completion against approval.
+  await observer.query("update desk_private.dot_snapshots set expires_at=clock_timestamp()-interval '1 second' where id=$1",[lastBinding]);
+  await begin(a);
+  const fresh = (await a.query('select public.desk_dot_read(null,null,true) as s')).rows[0].s;
+  const pendingEdit = await save(a, fresh, [edit(third.id,'Must not overwrite completion')]);
+  await a.query('commit');
+  const live = fresh.rows.find(row => row.kind === 'prepTasks' && row.id === third.id);
+  await begin(a);
+  await begin(b);
+  await v2(a,randomUUID(),[change(third.id,live.version,{...live.payload,done:true})],
+    [{id:third.id,expected:live.version,action:'complete'}]);
+  const refused = assert.rejects(command(b,randomUUID(),pendingEdit),{code:'40001'});
+  await waitForB();
+  await a.query('commit');
+  await refused;
+  await b.query('rollback');
+  const completed = await counts();
+  assert.equal(completed.rows.find(([id]) => id === third.id)[2].done,true);
+  assert.equal(+completed.events,+restored.events+1);
+  assert.equal(+completed.receipts,+restored.receipts+2); // save and ordinary completion
+  console.log('Ordinary completion won the account lock, pending approval preserved the completion.');
   const { redacted } = (await observer.query('select desk_private.dot_redact(to_jsonb($1::text)) as redacted',
     ["保留'HTTPS://example.test/signed?token=synthetic'与普通 don't 文本"])).rows[0];
   assert.equal(redacted, "保留'[链接或凭据已省略]'与普通 don't 文本");
@@ -268,6 +290,7 @@ try {
   await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], scale))]);
   await a.query('commit');
   await observer.query('select desk_private.enable_rolling_prep($1)', [userB]);
+  await observer.query('select desk_private.set_dot_proposal_writes($1,true)', [userB]);
   async function scaleBytes() {
     await a.query('begin');
     await a.query('set local role authenticated');

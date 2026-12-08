@@ -1,7 +1,7 @@
 begin;
 
 alter table desk_private.prep_coverage
-  add column dot_writes_enabled boolean not null default true;
+  add column dot_writes_enabled boolean not null default false;
 
 alter table desk_private.prep_events
   drop constraint if exists prep_events_action_check;
@@ -114,6 +114,21 @@ revoke all on function desk_private.guard_prep_proposal_update() from public, an
 create trigger guard_prep_proposal_update
   before update on desk_private.prep_proposals
   for each row execute function desk_private.guard_prep_proposal_update();
+
+-- Per-course load inputs exclude titles, notes and unrelated session activity.
+create function desk_private.dot_week_loads(p_uid uuid, term text, weeks text[]) returns jsonb
+language sql stable set search_path = '' as $$
+  select coalesce(jsonb_object_agg(week,courses),'{}'::jsonb) from (
+    select week,jsonb_object_agg(course_id,metric) courses from (
+      select e.payload->>'week' week,e.payload->>'courseId' course_id,
+        jsonb_build_array(count(*),count(e.payload->>'estimateMinutes'),sum((e.payload->>'estimateMinutes')::numeric::int)) metric
+      from public.desk_entities e where e.user_id=p_uid and e.kind='prepTasks' and not e.deleted
+        and e.payload->>'termId'=term and not (e.payload->>'done')::boolean
+        and coalesce(e.payload->>'disposition','active')='active'
+        and (weeks is null or e.payload->>'week'=any(weeks))
+      group by 1,2) metrics group by week) totals
+$$;
+revoke all on function desk_private.dot_week_loads(uuid,text,text[]) from public, anon, authenticated;
 
 -- Extend desk_dot_read so manifest.budgetVersions covers every schedulable Monday
 -- of the selected term (preserving null for unsaved future plans) and exposes dotWritesEnabled.
@@ -254,6 +269,26 @@ begin
       'timezone', status->>'timezone', 'weekStart', status->>'start', 'weekEnd', status->>'end',
       'historyUpper', status->'upper', 'rows', version_index,
       'taskScope', 'allTasksInTerm',
+      'weekLoads', desk_private.dot_week_loads(uid,selected,null),
+      'resultSessionIds', (select coalesce(jsonb_object_agg(e.id,e.payload->>'sessionId'),'{}'::jsonb)
+        from public.desk_entities e where e.user_id=uid and e.kind='results' and not e.deleted
+          and e.payload->>'termId'=selected and coalesce(e.payload->>'sessionId','')<>''),
+      'recordedSchool', (select coalesce(jsonb_object_agg(week,minutes),'{}'::jsonb)
+        from (select week,jsonb_object_agg(subject_id,total) minutes from (
+          select date_trunc('week',(s.payload->>'day')::date::timestamp)::date as week,
+            sub.id as subject_id,sum((s.payload->>'minutes')::int) total
+          from public.desk_entities s join public.desk_entities sub on sub.user_id=s.user_id
+            and sub.kind='subjects' and sub.id=s.payload->>'subjectId' and not sub.deleted
+            and sub.payload->>'track'='school'
+          where s.user_id=uid and s.kind='sessions' and not s.deleted
+            and (s.payload->>'day')::date between earliest and (observed at time zone (status->>'timezone'))::date
+          group by 1,2) totals group by week) weeks),
+      'termCourseIds', (select coalesce(jsonb_agg(c->'subjectId'), '[]'::jsonb)
+        from jsonb_array_elements(term_doc->'courses') c),
+      'mergeSources', (select coalesce(jsonb_object_agg(e.id,
+        jsonb_build_object('target',e.payload->>'mergedInto','version',e.version)), '{}'::jsonb)
+        from public.desk_entities e where e.user_id=uid and e.kind='prepTasks' and not e.deleted
+          and e.payload->>'termId'=selected and e.payload->>'disposition'='merged'),
       'taskTombstones', (select coalesce(jsonb_object_agg(e.id, e.version), '{}')
         from public.desk_entities e where e.user_id = uid and e.kind = 'prepTasks' and e.deleted),
       'taskGroups', (select coalesce(jsonb_agg(to_jsonb(groups) order by groups.course_id, groups.week), '[]') from (
@@ -307,7 +342,7 @@ begin
   exception when others then
     return false;
   end;
-  if trunc(num) <> num or (p_val#>>'{}') ~ '[.]' then
+  if trunc(num) <> num then
     return false;
   end if;
   return num >= p_min and num <= p_max;
@@ -343,6 +378,12 @@ begin
 end;
 $$;
 revoke all on function desk_private.dot_assert_no_duplicate_keys(json, text) from public, anon, authenticated;
+
+create function desk_private.dot_text_length(value text) returns int
+language sql immutable strict set search_path = '' as $$
+  select length(value) + length(regexp_replace(value, U&'[^\+010000-\+10FFFF]', '', 'g'))
+$$;
+revoke all on function desk_private.dot_text_length(text) from public, anon, authenticated;
 
 create function desk_private.dot_parse_proposal(p_raw text) returns jsonb
 language plpgsql immutable set search_path = '' as $$
@@ -400,8 +441,8 @@ begin
     raise exception 'targetWeek 必须是有效周一日期。' using errcode = '22023', detail = '$.targetWeek';
   end if;
   if jsonb_typeof(v_doc->'summary') <> 'string'
-    or char_length(v_doc->>'summary') > 500
-    or char_length(btrim(v_doc->>'summary')) < 1 then
+    or desk_private.dot_text_length(v_doc->>'summary') > 500
+    or (v_doc->>'summary') !~ '[^[:space:]]' then
     raise exception 'summary 必须是 1–500 字非空文本。' using errcode = '22023', detail = '$.summary';
   end if;
   if jsonb_typeof(v_doc->'operations') <> 'array'
@@ -413,8 +454,8 @@ begin
     if jsonb_typeof(v_op) <> 'object'
       or jsonb_typeof(v_op->'action') <> 'string'
       or jsonb_typeof(v_op->'reason') <> 'string'
-      or char_length(v_op->>'reason') > 500
-      or char_length(btrim(v_op->>'reason')) < 1 then
+      or desk_private.dot_text_length(v_op->>'reason') > 500
+      or (v_op->>'reason') !~ '[^[:space:]]' then
       raise exception '第 % 项操作缺少有效的 action 或 reason。', v_idx + 1
         using errcode = '22023', detail = format('$.operations[%s]', v_idx);
     end if;
@@ -438,8 +479,8 @@ begin
           or jsonb_typeof(v_op->'taskId') <> 'string' or (v_op->>'taskId') !~* v_uuid_re
           or jsonb_typeof(v_op->'courseId') <> 'string' or (v_op->>'courseId') !~ v_id_re
           or jsonb_typeof(v_op->'week') <> 'string' or not desk_private.dot_valid_monday(v_op->>'week')
-          or jsonb_typeof(v_op->'title') <> 'string' or char_length(v_op->>'title') > 200 or char_length(btrim(v_op->>'title')) < 1
-          or (v_op ? 'notes' and (jsonb_typeof(v_op->'notes') <> 'string' or char_length(v_op->>'notes') > 10000))
+          or jsonb_typeof(v_op->'title') <> 'string' or desk_private.dot_text_length(v_op->>'title') > 200 or (v_op->>'title') !~ '[^[:space:]]'
+          or (v_op ? 'notes' and (jsonb_typeof(v_op->'notes') <> 'string' or desk_private.dot_text_length(v_op->>'notes') > 10000))
           or (v_op ? 'estimateMinutes' and not desk_private.dot_valid_int(v_op->'estimateMinutes', 1, 10080)) then
           raise exception '第 % 项 create 字段无效。', v_idx + 1
             using errcode = '22023', detail = format('$.operations[%s]', v_idx);
@@ -451,7 +492,7 @@ begin
           v_clean_op := v_clean_op || jsonb_build_object('notes', v_op->>'notes');
         end if;
         if v_op ? 'estimateMinutes' then
-          v_clean_op := v_clean_op || jsonb_build_object('estimateMinutes', (v_op->>'estimateMinutes')::int);
+          v_clean_op := v_clean_op || jsonb_build_object('estimateMinutes', (v_op->>'estimateMinutes')::numeric::int);
         end if;
 
       when 'edit' then
@@ -470,15 +511,15 @@ begin
         v_clean_fields := '{}'::jsonb;
         if v_fields ? 'title' then
           if jsonb_typeof(v_fields->'title') <> 'string'
-            or char_length(v_fields->>'title') > 200
-            or char_length(btrim(v_fields->>'title')) < 1 then
+            or desk_private.dot_text_length(v_fields->>'title') > 200
+            or (v_fields->>'title') !~ '[^[:space:]]' then
             raise exception '第 % 项 edit.fields.title 无效。', v_idx + 1
               using errcode = '22023', detail = format('$.operations[%s].fields.title', v_idx);
           end if;
           v_clean_fields := v_clean_fields || jsonb_build_object('title', v_fields->>'title');
         end if;
         if v_fields ? 'notes' then
-          if jsonb_typeof(v_fields->'notes') <> 'string' or char_length(v_fields->>'notes') > 10000 then
+          if jsonb_typeof(v_fields->'notes') <> 'string' or desk_private.dot_text_length(v_fields->>'notes') > 10000 then
             raise exception '第 % 项 edit.fields.notes 无效。', v_idx + 1
               using errcode = '22023', detail = format('$.operations[%s].fields.notes', v_idx);
           end if;
@@ -491,7 +532,7 @@ begin
               using errcode = '22023', detail = format('$.operations[%s].fields.estimateMinutes', v_idx);
           end if;
           v_clean_fields := v_clean_fields || jsonb_build_object('estimateMinutes',
-            case when v_fields->'estimateMinutes' = 'null'::jsonb then null::int else (v_fields->>'estimateMinutes')::int end);
+            case when v_fields->'estimateMinutes' = 'null'::jsonb then null::int else (v_fields->>'estimateMinutes')::numeric::int end);
         end if;
         v_clean_op := jsonb_build_object('action','edit','reason',v_op->>'reason',
           'taskId',v_op->>'taskId','fields',v_clean_fields);
@@ -598,7 +639,7 @@ begin
     v_out := v_out || jsonb_build_object('mergedInto', p_task->>'mergedInto');
   end if;
   if p_task ? 'estimateMinutes' and p_task->'estimateMinutes' <> 'null'::jsonb then
-    v_out := v_out || jsonb_build_object('estimateMinutes', (p_task->>'estimateMinutes')::int);
+    v_out := v_out || jsonb_build_object('estimateMinutes', (p_task->>'estimateMinutes')::numeric::int);
   end if;
   return v_out;
 end;
@@ -821,7 +862,6 @@ revoke all on function desk_private.dot_course_targets(uuid, jsonb, date, date, 
 -- Crop the required read-set strictly from the original dot_snapshots manifest.
 -- Never backfills missing observations from live desk_entities.
 create function desk_private.dot_crop_read_set(
-  p_uid uuid,
   p_manifest jsonb,
   p_request jsonb
 ) returns jsonb
@@ -860,6 +900,10 @@ declare
 begin
   if jsonb_typeof(p_manifest) <> 'object'
     or p_manifest->>'protocol' is distinct from '2'
+    or jsonb_typeof(p_manifest->'weekLoads') is distinct from 'object'
+    or jsonb_typeof(p_manifest->'recordedSchool') is distinct from 'object'
+    or jsonb_typeof(p_manifest->'termCourseIds') is distinct from 'array'
+    or jsonb_typeof(p_manifest->'mergeSources') is distinct from 'object'
     or p_manifest->>'taskScope' is distinct from 'allTasksInTerm'
     or p_manifest->>'termId' is distinct from v_term_id
     or p_manifest->>'targetWeek' is distinct from v_target_week
@@ -984,11 +1028,7 @@ begin
     end case;
   end loop;
 
-  select coalesce(array_agg(distinct c->>'subjectId'), '{}')
-  into v_term_courses
-  from public.desk_entities t,
-    lateral jsonb_array_elements(coalesce(t.payload->'courses', '[]'::jsonb)) c
-  where t.user_id = p_uid and t.kind = 'terms' and t.id = v_term_id and not t.deleted;
+  v_term_courses := array(select jsonb_array_elements_text(p_manifest->'termCourseIds'));
 
   select coalesce(jsonb_object_agg(r->>'id', (r->>'version')::bigint), '{}'::jsonb)
   into v_subjects
@@ -1069,19 +1109,36 @@ begin
     ),
     'settingsVersion', v_settings_ver,
     'termVersion', v_term_ver,
+    'academicVersion', (select r->'version' from jsonb_array_elements(v_rows) r
+      where r->>'kind'='academic' and r->>'id'='current' and not (r->>'deleted')::boolean),
     'subjects', v_subjects,
     'createdTaskIds', to_jsonb(v_created),
     'directTasks', v_direct,
+    'mergeSources', (select coalesce(jsonb_object_agg(key,value),'{}'::jsonb)
+      from jsonb_each(p_manifest->'mergeSources') where v_direct ? (value->>'target')),
     'groups', v_groups,
     'budgets', v_budgets,
+    'weekLoads', (select coalesce(jsonb_object_agg(key,value),'{}'::jsonb)
+      from jsonb_each(p_manifest->'weekLoads') where key=any(v_weeks)),
     'exams', v_exams,
     'assessments', v_assessments,
     'results', v_results,
+    'linkedSessions', (select coalesce(jsonb_object_agg(r->>'id',r->'version'),'{}'::jsonb)
+      from jsonb_array_elements(v_rows) r where r->>'kind'='sessions' and not (r->>'deleted')::boolean
+        and r->>'id' in (select value from jsonb_each_text(p_manifest->'resultSessionIds') where v_results ? key)),
     'adjustments', v_adjustments
   );
 end;
 $$;
-revoke all on function desk_private.dot_crop_read_set(uuid, jsonb, jsonb) from public, anon, authenticated;
+revoke all on function desk_private.dot_crop_read_set(jsonb, jsonb) from public, anon, authenticated;
+
+create function desk_private.dot_merge_sources(p_uid uuid, targets jsonb) returns jsonb
+language sql stable set search_path = '' as $$
+  select coalesce(jsonb_object_agg(e.id,jsonb_build_object('target',e.payload->>'mergedInto','version',e.version)),'{}'::jsonb)
+  from public.desk_entities e where e.user_id=p_uid and e.kind='prepTasks' and not e.deleted
+    and e.payload->>'disposition'='merged' and targets ? (e.payload->>'mergedInto')
+$$;
+revoke all on function desk_private.dot_merge_sources(uuid,jsonb) from public, anon, authenticated;
 
 create function desk_private.dot_check_read_set(
   p_uid uuid,
@@ -1121,6 +1178,13 @@ begin
       'path', 'academic.term', 'reason', '学期配置、课程权重或归档状态已变化。'));
   end if;
 
+  select e.version into v_live_ver from public.desk_entities e
+    where e.user_id=p_uid and e.kind='academic' and e.id='current' and not e.deleted;
+  if v_live_ver is distinct from (p_read_set->>'academicVersion')::bigint then
+    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
+      'path','academic.current','reason','学业配置已改变。'));
+  end if;
+
   for v_kv in select key, (value#>>'{}')::bigint as ver from jsonb_each(coalesce(p_read_set->'subjects', '{}'::jsonb)) loop
     select e.version into v_live_ver from public.desk_entities e
       where e.user_id = p_uid and e.kind = 'subjects' and e.id = v_kv.key and not e.deleted;
@@ -1147,6 +1211,13 @@ begin
       v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
         'path', 'prep.tasks.' || v_kv.key, 'reason', format('任务 "%s" 在基线快照后已被修改、完成或处置。', v_kv.key)));
     end if;
+  end loop;
+
+  v_live_map := desk_private.dot_merge_sources(p_uid,p_read_set->'directTasks');
+  for v_cid in select k from jsonb_object_keys(v_live_map || (p_read_set->'mergeSources')) k
+    where v_live_map->k is distinct from p_read_set->'mergeSources'->k loop
+    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
+      'path','prep.tasks.' || v_cid,'reason','任务合并关系已改变。'));
   end loop;
 
   for v_grp in select value from jsonb_array_elements(coalesce(p_read_set->'groups', '[]'::jsonb)) loop
@@ -1179,6 +1250,12 @@ begin
   end loop;
 
   v_courses := array(select jsonb_array_elements_text(coalesce(p_read_set#>'{scope,courses}', '[]'::jsonb)));
+  v_live_map := desk_private.dot_week_loads(p_uid,p_term_id,
+    array(select jsonb_array_elements_text(p_read_set#>'{scope,weeks}')));
+  if v_live_map is distinct from p_read_set->'weekLoads' then
+    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
+      'path','prep.weekLoads','reason','关联周的待办任务数或估时已改变。'));
+  end if;
   v_term_courses := array(select jsonb_array_elements_text(coalesce(p_read_set#>'{scope,termCourses}', '[]'::jsonb)));
 
   select coalesce(jsonb_object_agg(e.id, e.version), '{}'::jsonb)
@@ -1211,6 +1288,15 @@ begin
     v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
       'path', 'academic.results', 'reason', '受影响课程的学业成果证据已变化。'));
   end if;
+
+  for v_kv in select key,value from jsonb_each(p_read_set->'linkedSessions') loop
+    select e.version into v_live_ver from public.desk_entities e
+      where e.user_id=p_uid and e.kind='sessions' and e.id=v_kv.key and not e.deleted;
+    if to_jsonb(v_live_ver) is distinct from v_kv.value then
+      v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
+        'path','study.sessions.' || v_kv.key,'reason','成果引用的学习记录已改变。'));
+    end if;
+  end loop;
 
   v_plan_start := v_window_start;
   v_plan_end := greatest(v_snap_week + 7, v_target_week);
@@ -1250,7 +1336,8 @@ create function desk_private.dot_simulate_proposal(
   p_classify_week date,
   p_exec_week date,
   p_as_of timestamptz,
-  p_zone text
+  p_zone text,
+  p_recorded_school jsonb default null
 ) returns jsonb
 language plpgsql stable set search_path = '' as $$
 declare
@@ -1403,7 +1490,7 @@ begin
           'disposition', 'active'
         );
         if v_op ? 'estimateMinutes' then
-          v_candidate := v_candidate || jsonb_build_object('estimateMinutes', (v_op->>'estimateMinutes')::int);
+          v_candidate := v_candidate || jsonb_build_object('estimateMinutes', (v_op->>'estimateMinutes')::numeric::int);
         end if;
         if not desk_private.valid_prep_payload('prepTasks', v_tid, v_candidate) then
           raise exception '新建任务负载无效: %', v_tid
@@ -1874,26 +1961,30 @@ begin
       v_school_budget := null;
     end if;
 
-    select coalesce(sum((s.payload->>'minutes')::int), 0)::int into v_rec_school
-    from public.desk_entities s
-    join public.desk_entities sub on sub.user_id = s.user_id and sub.kind = 'subjects'
-      and not sub.deleted and sub.id = s.payload->>'subjectId' and sub.payload->>'track' = 'school'
-    where s.user_id = p_uid and s.kind = 'sessions' and not s.deleted
-      and (s.payload->>'day')::date >= v_w::date
-      and (s.payload->>'day')::date < (v_w::date + 7)
-      and (s.payload->>'day')::date <= v_clock_day;
-
+    if p_recorded_school is not null then
+      select coalesce(sum(value::int),0) into v_rec_school
+      from jsonb_each_text(coalesce(p_recorded_school->v_w,'{}'::jsonb));
+    else
+      select coalesce(sum((s.payload->>'minutes')::int), 0)::int into v_rec_school
+      from public.desk_entities s
+      join public.desk_entities sub on sub.user_id = s.user_id and sub.kind = 'subjects'
+        and not sub.deleted and sub.id = s.payload->>'subjectId' and sub.payload->>'track' = 'school'
+      where s.user_id = p_uid and s.kind = 'sessions' and not s.deleted
+        and (s.payload->>'day')::date >= v_w::date
+        and (s.payload->>'day')::date < (v_w::date + 7)
+        and (s.payload->>'day')::date <= v_clock_day;
+    end if;
     v_school_rem := case when v_school_budget is null then null else greatest(0, v_school_budget - v_rec_school) end;
     v_targets := desk_private.dot_course_targets(p_uid, v_term_doc, v_w::date, p_classify_week, p_as_of, p_zone);
 
-    select coalesce(sum((val->>'estimateMinutes')::int) filter (where val ? 'estimateMinutes'), 0)::int,
+    select coalesce(sum((val->>'estimateMinutes')::numeric::int) filter (where val ? 'estimateMinutes'), 0)::int,
       count(*) filter (where not (val ? 'estimateMinutes'))::int,
       count(*)::int
     into v_w_before_est, v_w_before_unest, v_w_before_cnt
     from jsonb_each(v_initial_tasks) t(k, val)
     where val->>'week' = v_w and val->>'disposition' = 'active' and not (val->>'done')::boolean;
 
-    select coalesce(sum((val->>'estimateMinutes')::int) filter (where val ? 'estimateMinutes'), 0)::int,
+    select coalesce(sum((val->>'estimateMinutes')::numeric::int) filter (where val ? 'estimateMinutes'), 0)::int,
       count(*) filter (where not (val ? 'estimateMinutes'))::int,
       count(*)::int
     into v_w_after_est, v_w_after_unest, v_w_after_cnt
@@ -1939,7 +2030,7 @@ begin
           where val->>'week' = v_w and val->>'disposition' = 'active' and not (val->>'done')::boolean
       ) cs order by cid
     loop
-      select coalesce(sum((val->>'estimateMinutes')::int) filter (where val ? 'estimateMinutes'), 0)::int,
+      select coalesce(sum((val->>'estimateMinutes')::numeric::int) filter (where val ? 'estimateMinutes'), 0)::int,
         count(*) filter (where not (val ? 'estimateMinutes'))::int,
         count(*)::int
       into v_c_before_est, v_c_before_unest, v_c_before_cnt
@@ -1947,7 +2038,7 @@ begin
       where val->>'week' = v_w and val->>'courseId' = v_c
         and val->>'disposition' = 'active' and not (val->>'done')::boolean;
 
-      select coalesce(sum((val->>'estimateMinutes')::int) filter (where val ? 'estimateMinutes'), 0)::int,
+      select coalesce(sum((val->>'estimateMinutes')::numeric::int) filter (where val ? 'estimateMinutes'), 0)::int,
         count(*) filter (where not (val ? 'estimateMinutes'))::int,
         count(*)::int,
         coalesce(jsonb_agg(val->>'id' order by (val->>'position')::bigint, val->>'id'), '[]'::jsonb)
@@ -1960,14 +2051,17 @@ begin
       v_c_budget := case when v_school_budget is not null and v_c_weight is not null
         then floor(v_c_weight * v_school_budget + 0.5)::int else null end;
 
-      select coalesce(sum((s.payload->>'minutes')::int), 0)::int into v_c_rec
-      from public.desk_entities s
-      where s.user_id = p_uid and s.kind = 'sessions' and not s.deleted
-        and s.payload->>'subjectId' = v_c
-        and (s.payload->>'day')::date >= v_w::date
-        and (s.payload->>'day')::date < (v_w::date + 7)
-        and (s.payload->>'day')::date <= v_clock_day;
-
+      if p_recorded_school is not null then
+        v_c_rec := coalesce((p_recorded_school->v_w->>v_c)::int,0);
+      else
+        select coalesce(sum((s.payload->>'minutes')::int), 0)::int into v_c_rec
+        from public.desk_entities s
+        where s.user_id = p_uid and s.kind = 'sessions' and not s.deleted
+          and s.payload->>'subjectId' = v_c
+          and (s.payload->>'day')::date >= v_w::date
+          and (s.payload->>'day')::date < (v_w::date + 7)
+          and (s.payload->>'day')::date <= v_clock_day;
+      end if;
       v_c_rem := case when v_c_budget is null then null else greatest(0, v_c_budget - v_c_rec) end;
       v_c_reasons := '[]'::jsonb;
       if v_w::date < p_classify_week then
@@ -2046,7 +2140,7 @@ begin
   );
 end;
 $$;
-revoke all on function desk_private.dot_simulate_proposal(uuid, jsonb, uuid, date, date, timestamptz, text)
+revoke all on function desk_private.dot_simulate_proposal(uuid, jsonb, uuid, date, date, timestamptz, text, jsonb)
   from public, anon, authenticated;
 
 -- Evaluate reverse-order safe compensation undo for an applied proposal.
@@ -2157,23 +2251,11 @@ begin
     end if;
   end loop;
 
-  for v_ef in select value from jsonb_array_elements(p_prop.effects->'tasks') where value->'before' = 'null'::jsonb loop
-    for v_ref_id in
-      select e.id from public.desk_entities e
-      where e.user_id = p_uid and e.kind = 'prepTasks' and not e.deleted
-        and e.payload->>'disposition' = 'merged'
-        and e.payload->>'mergedInto' = v_ef->>'id'
-        and not exists (
-          select 1 from jsonb_array_elements(p_prop.effects->'tasks') own
-          where own->>'id' = e.id and own->>'action' = 'merge'
-        )
-      order by e.id
-    loop
-      v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-        'taskId', v_ref_id,
-        'path', 'prep.tasks.' || v_ref_id,
-        'reason', format('新建任务 "%s" 已被任务 "%s" 作为合并目标引用，不能撤销为 voided。', v_ef->>'id', v_ref_id)));
-    end loop;
+  v_live_members := desk_private.dot_merge_sources(p_uid,v_post_versions);
+  for v_ref_id in select k from jsonb_object_keys(v_live_members || (p_prop.applied_result->'mergeSources')) k
+    where v_live_members->k is distinct from p_prop.applied_result->'mergeSources'->k loop
+    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
+      'taskId',v_ref_id,'path','prep.tasks.' || v_ref_id,'reason','执行后任务合并关系已改变。'));
   end loop;
 
   if jsonb_array_length(v_conflicts) > 0 then
@@ -2299,6 +2381,48 @@ $$;
 revoke all on function desk_private.dot_undo_plan(uuid, desk_private.prep_proposals, text)
   from public, anon, authenticated;
 
+-- Review and approval must evaluate the same week and course conclusions.
+create function desk_private.dot_load_conflicts(saved jsonb, live jsonb, current_week date)
+returns jsonb language sql immutable set search_path = '' as $$
+  with weeks as (
+    select w, (select x from jsonb_array_elements(saved->'load') x where x->>'week'=w->>'week') as prior
+    from jsonb_array_elements(live->'load') w where (w->>'week')::date >= current_week
+  ), metrics as (
+    select 'study.weeks.' || (w->>'week') || '.budget' as path, w as metric, prior from weeks
+    union all
+    select 'study.weeks.' || (w->>'week') || '.' || (c->>'courseId'), c,
+      (select x from jsonb_array_elements(prior->'courses') x where x->>'courseId'=c->>'courseId')
+    from weeks cross join lateral jsonb_array_elements(w->'courses') c
+    where saved->'affectedCourseIds' ? (c->>'courseId')
+  )
+  select coalesce(jsonb_agg(jsonb_build_object('path',path,'reason','负荷结论已改变，请重新预览。') order by path),'[]'::jsonb)
+  from metrics where prior is null or metric->>'status' is distinct from prior->>'status'
+    or (metric->>'status'='over_budget' and metric->'excessMinutes' is distinct from prior->'excessMinutes')
+$$;
+revoke all on function desk_private.dot_load_conflicts(jsonb,jsonb,date) from public, anon, authenticated;
+
+create function desk_private.dot_bound_simulation(p_uid uuid, request jsonb, snap desk_private.dot_snapshots,
+  current_week date, as_of timestamptz, zone text) returns jsonb
+language plpgsql stable set search_path = '' as $$
+declare
+  observed_week date := (snap.manifest->>'currentWeek')::date;
+  original jsonb;
+  live jsonb;
+  conflicts jsonb;
+begin
+  original := desk_private.dot_simulate_proposal(p_uid,request,snap.id,observed_week,observed_week,
+    snap.observed_at,snap.manifest->>'timezone',snap.manifest->'recordedSchool');
+  live := desk_private.dot_simulate_proposal(p_uid,request,snap.id,current_week,current_week,as_of,zone);
+  conflicts := desk_private.dot_load_conflicts(original->'preview',live->'preview',current_week);
+  if original->'effects' is distinct from live->'effects' or jsonb_array_length(conflicts)>0 then
+    raise exception '规划基线后的负荷或任务差异已改变，请重新规划。' using errcode='40001', detail=conflicts::text;
+  end if;
+  return original;
+end;
+$$;
+revoke all on function desk_private.dot_bound_simulation(uuid,jsonb,desk_private.dot_snapshots,date,timestamptz,text)
+  from public, anon, authenticated;
+
 -- Read-only server verification & preview RPC.
 create function desk_private.desk_dot_preview(proposal_json text) returns jsonb
 language plpgsql security definer set search_path = '' as $$
@@ -2334,8 +2458,7 @@ begin
       using errcode = '22023', detail = 'DOT_SNAPSHOT_INVALID';
   end if;
 
-  v_snap_week := (v_snap.manifest->>'currentWeek')::date;
-  v_read_set := desk_private.dot_crop_read_set(v_uid, v_snap.manifest, v_request);
+  v_read_set := desk_private.dot_crop_read_set(v_snap.manifest, v_request);
   v_conflicts := desk_private.dot_check_read_set(v_uid, v_request->>'termId', v_read_set);
 
   if jsonb_array_length(v_conflicts) > 0 then
@@ -2354,9 +2477,7 @@ begin
     );
   end if;
 
-  v_sim := desk_private.dot_simulate_proposal(
-    v_uid, v_request, v_snap.id, v_snap_week, v_wk.week, v_now, v_wk.timezone
-  );
+  v_sim := desk_private.dot_bound_simulation(v_uid,v_request,v_snap,v_wk.week,v_now,v_wk.timezone);
 
   return jsonb_build_object(
     'protocol', 2,
@@ -2382,26 +2503,6 @@ grant execute on function desk_private.desk_dot_preview(text) to authenticated;
 
 -- Dedicated closed-union Dot command entrypoint (save / reject / apply / undo).
 -- Never accepts raw entity changes.
--- Review and approval must evaluate the same week and course conclusions.
-create function desk_private.dot_load_conflicts(saved jsonb, live jsonb, current_week date)
-returns jsonb language sql immutable set search_path = '' as $$
-  with weeks as (
-    select w, (select x from jsonb_array_elements(saved->'load') x where x->>'week'=w->>'week') as prior
-    from jsonb_array_elements(live->'load') w where (w->>'week')::date >= current_week
-  ), metrics as (
-    select 'study.weeks.' || (w->>'week') || '.budget' as path, w as metric, prior from weeks
-    union all
-    select 'study.weeks.' || (w->>'week') || '.' || (c->>'courseId'), c,
-      (select x from jsonb_array_elements(prior->'courses') x where x->>'courseId'=c->>'courseId')
-    from weeks cross join lateral jsonb_array_elements(w->'courses') c
-    where saved->'affectedCourseIds' ? (c->>'courseId')
-  )
-  select coalesce(jsonb_agg(jsonb_build_object('path',path,'reason','负荷结论已改变，请重新预览。') order by path),'[]'::jsonb)
-  from metrics where prior is null or metric->>'status' is distinct from prior->>'status'
-    or (metric->>'status'='over_budget' and metric->'excessMinutes' is distinct from prior->'excessMinutes')
-$$;
-revoke all on function desk_private.dot_load_conflicts(jsonb,jsonb,date) from public, anon, authenticated;
-
 create function desk_private.desk_dot_command(operation_id uuid, command jsonb) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -2463,15 +2564,15 @@ begin
         or (command->>'proposalId') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
         or not desk_private.dot_valid_int(command->'expectedVersion', 1, 9007199254740991)
         or jsonb_typeof(command->'reason') <> 'string'
-        or char_length(command->>'reason') > 500
-        or char_length(btrim(command->>'reason')) < 1 then
+        or desk_private.dot_text_length(command->>'reason') > 500
+        or (command->>'reason') !~ '[^[:space:]]' then
         raise exception 'Invalid Dot reject command fields' using errcode = '22023';
       end if;
       v_reason := command->>'reason';
       v_receipt_cmd := jsonb_build_object(
         'protocol', 'dot_v1', 'type', 'reject',
         'proposalId', lower(command->>'proposalId'),
-        'expectedVersion', (command->>'expectedVersion')::bigint,
+        'expectedVersion', (command->>'expectedVersion')::numeric::bigint,
         'reason', v_reason
       );
 
@@ -2486,7 +2587,7 @@ begin
       v_receipt_cmd := jsonb_build_object(
         'protocol', 'dot_v1', 'type', 'apply',
         'proposalId', lower(command->>'proposalId'),
-        'expectedVersion', (command->>'expectedVersion')::bigint
+        'expectedVersion', (command->>'expectedVersion')::numeric::bigint
       );
 
     when 'undo' then
@@ -2496,15 +2597,15 @@ begin
         or (command->>'proposalId') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
         or not desk_private.dot_valid_int(command->'expectedVersion', 1, 9007199254740991)
         or jsonb_typeof(command->'reason') <> 'string'
-        or char_length(command->>'reason') > 500
-        or char_length(btrim(command->>'reason')) < 1 then
+        or desk_private.dot_text_length(command->>'reason') > 500
+        or (command->>'reason') !~ '[^[:space:]]' then
         raise exception 'Invalid Dot undo command fields' using errcode = '22023';
       end if;
       v_reason := command->>'reason';
       v_receipt_cmd := jsonb_build_object(
         'protocol', 'dot_v1', 'type', 'undo',
         'proposalId', lower(command->>'proposalId'),
-        'expectedVersion', (command->>'expectedVersion')::bigint,
+        'expectedVersion', (command->>'expectedVersion')::numeric::bigint,
         'reason', v_reason
       );
   end case;
@@ -2567,16 +2668,14 @@ begin
     end if;
 
     v_snap_week := (v_snap.manifest->>'currentWeek')::date;
-    v_read_set := desk_private.dot_crop_read_set(v_uid, v_snap.manifest, v_request);
+    v_read_set := desk_private.dot_crop_read_set(v_snap.manifest, v_request);
     v_conflicts := desk_private.dot_check_read_set(v_uid, v_request->>'termId', v_read_set);
     if jsonb_array_length(v_conflicts) > 0 then
       raise exception '原始规划基线所观察的依赖已变化（%），请刷新并新建提案。', v_conflicts#>>'{0,path}'
         using errcode = '40001', detail = v_conflicts::text;
     end if;
 
-    v_sim := desk_private.dot_simulate_proposal(
-      v_uid, v_request, v_snap.id, v_snap_week, v_wk.week, v_accepted, v_wk.timezone
-    );
+    v_sim := desk_private.dot_bound_simulation(v_uid,v_request,v_snap,v_wk.week,v_accepted,v_wk.timezone);
     if command ? 'expectedEffects'
       and desk_private.dot_redact(v_sim->'effects') is distinct from desk_private.dot_redact(command->'expectedEffects') then
       raise exception '客户端预览结果与服务端规范化计算不一致，请重新生成预览。'
@@ -2622,7 +2721,7 @@ begin
   end if;
 
   if v_cmd_type = 'reject' then
-    if v_prop.status <> 'pending' or v_prop.version <> (command->>'expectedVersion')::bigint then
+    if v_prop.status <> 'pending' or v_prop.version <> (command->>'expectedVersion')::numeric::bigint then
       raise exception '提案状态或版本已变化（当前状态：%），无法拒绝。', v_prop.status
         using errcode = '40001', detail = 'DOT_PROPOSAL_STATE';
     end if;
@@ -2652,7 +2751,7 @@ begin
   end if;
 
   if v_cmd_type = 'apply' then
-    if v_prop.status <> 'pending' or v_prop.version <> (command->>'expectedVersion')::bigint then
+    if v_prop.status <> 'pending' or v_prop.version <> (command->>'expectedVersion')::numeric::bigint then
       raise exception '提案状态或版本已变化（当前状态：%），无法重复或过期批准。', v_prop.status
         using errcode = '40001', detail = 'DOT_PROPOSAL_STATE';
     end if;
@@ -2803,6 +2902,7 @@ begin
           'executedWeek', v_wk.week,
           'crossWeek', v_wk.week > v_prop.snapshot_week,
           'postVersions', v_post_versions,
+          'mergeSources', desk_private.dot_merge_sources(v_uid,v_post_versions),
           'postGroups', v_post_groups
         )
     where user_id = v_uid and proposal_id = v_prop.proposal_id;
@@ -2813,7 +2913,7 @@ begin
   end if;
 
   -- v_cmd_type = 'undo'
-  if v_prop.status <> 'applied' or v_prop.version <> (command->>'expectedVersion')::bigint then
+  if v_prop.status <> 'applied' or v_prop.version <> (command->>'expectedVersion')::numeric::bigint then
     raise exception '提案状态或版本已变化（当前状态：%），无法撤销。', v_prop.status
       using errcode = '40001', detail = 'DOT_PROPOSAL_STATE';
   end if;
