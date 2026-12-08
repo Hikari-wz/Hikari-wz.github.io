@@ -15,7 +15,7 @@
     "test:browser": "node scripts/test-browser.mjs",
     "test:study": "node --test scripts/test-study.mjs && node scripts/test-study-browser.mjs",
     "test:academic": "node --test scripts/test-academic.mjs && node scripts/test-academic-browser.mjs",
-    "test:desk": "node --test scripts/test-desk.mjs scripts/test-prep-import.mjs scripts/test-rolling-prep.mjs scripts/test-dot.mjs && node scripts/test-desk-browser.mjs",
+    "test:desk": "node --test scripts/test-desk.mjs scripts/test-prep-import.mjs scripts/test-rolling-prep.mjs scripts/test-dot.mjs scripts/test-dot-proposals.mjs && node scripts/test-desk-browser.mjs",
     "test:desk:postgres": "node scripts/test-rolling-prep-postgres.mjs"
   },
   "dependencies": {

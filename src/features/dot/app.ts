@@ -1,3 +1,4 @@
+import { proposalPanel } from './proposal-panel.ts';
 import { cloudEnabled, client, owner } from '../desk/client.ts';
 import { DotBindingLimitError, openCloudRepository, type VerifiedRead } from '../desk/repository.ts';
 import { prepareDesk } from '../desk/ui.ts';
@@ -64,8 +65,10 @@ async function mount(root: HTMLElement) {
   let busy = false;
   let repository: Awaited<ReturnType<typeof openCloudRepository>> | undefined;
   let binding: Binding | null = null;
+  let boundObservation: Observation | null = null;
   let bound: DotSnapshot | null = null;
   let current: DotSnapshot | null = null;
+  let panel: ReturnType<typeof proposalPanel> | undefined;
   let failedBinding = false;
   let showOriginal = false;
   let termOptions: { id: string; name: string }[] = [];
@@ -77,6 +80,7 @@ async function mount(root: HTMLElement) {
     ended = true;
     repository?.close();
     if (removeBinding && account) saveBinding();
+    boundObservation = null;
     binding = bound = current = null;
     textarea.value = '';
     content.replaceChildren();
@@ -289,6 +293,7 @@ async function mount(root: HTMLElement) {
     }
     if (start && (binding || failedBinding) && !window.confirm('开始新规划并替换此标签页的绑定？已下载的旧快照仍引用原 ID。')) return;
     busy = true;
+    panel?.access(undefined);
     refreshButton.disabled = bindButton.disabled = retry.disabled = true;
     status.textContent = '正在核对云端数据…';
     host.setAttribute('aria-busy', 'true');
@@ -307,11 +312,12 @@ async function mount(root: HTMLElement) {
         binding = { snapshotId: observation.snapshotId, termId: observation.termId, targetWeek: observation.targetWeek,
           observedAt: new Date(observation.serverNow).toISOString(), expiresAt: new Date(observation.expiresAt).toISOString() };
         bound = current;
+        boundObservation = observation;
         failedBinding = false;
         saveBinding(binding.snapshotId);
       }
       if (binding && observation && Date.parse(binding.expiresAt) <= Date.parse(observation.serverNow)) {
-        binding = bound = null;
+        binding = bound = boundObservation = null;
         failedBinding = true;
         saveBinding();
       }
@@ -329,6 +335,7 @@ async function mount(root: HTMLElement) {
       if (read.state === 'oversize' && read.history) addHistory(host, read.history.termId, read.history.upper);
       showBinding();
       showExports();
+      panel?.access(observation?.dotWritesEnabled);
     } catch (error) {
       if (ended) return;
       if (error instanceof DotBindingLimitError) {
@@ -368,6 +375,7 @@ async function mount(root: HTMLElement) {
     window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
     window.addEventListener('online', () => { if (!ended && !busy) void refresh(); });
     repository = await openCloudRepository();
+    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding ?? undefined, () => boundObservation, () => refresh());
     let id: string | null = null;
     try { id = sessionStorage.getItem(storageKey()); } catch { /* Snapshot binding remains in memory. */ }
     if (id) {

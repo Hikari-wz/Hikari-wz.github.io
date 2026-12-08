@@ -110,6 +110,17 @@ const server=createServer(async(req,res)=>{
       req.setEncoding('utf8');
       let raw='';for await(const chunk of req)raw+=chunk;
       const input=raw?JSON.parse(raw):{};
+      const dotRpc = {
+        desk_dot_preview: ['proposal_json'], desk_dot_command: ['operation_id','command'],
+        desk_dot_proposals: ['before_seq','page_size'], desk_dot_proposal: ['proposal_id'],
+        desk_dot_receipt: ['operation_id'], desk_dot_undo_preview: ['proposal_id'],
+      };
+      const rpcName = url.pathname.split('/').pop();
+      if (Object.hasOwn(dotRpc,rpcName)) {
+        const args = dotRpc[rpcName].map(key => key === 'command' ? JSON.stringify(input[key]) : input[key]);
+        return send(200,(await database.as(id,'select public.' + rpcName + '(' +
+          args.map((_,i) => '$' + (i+1)).join(',') + ') as result',args)).rows[0].result);
+      }
       if(url.pathname.endsWith('/desk_dot_read')) {
         return send(200,(await database.as(id,'select public.desk_dot_read($1,$2,$3) as data',
           [input.term_id,input.target_week,input.bind])).rows[0].data);
@@ -450,6 +461,7 @@ try {
   console.log('Logout privacy, different-account cache isolation and mobile-width layout verified.');
   await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
   await testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy });
+  await database.db.query('select desk_private.set_dot_proposal_writes($1,true)',[userA]);
   await testDotBrowser({ browser, devices, base, login });
 } finally {
   await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await database.db.close();

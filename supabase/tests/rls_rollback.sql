@@ -55,11 +55,66 @@ do $$ begin
       '[{"kind":"prepTasks","id":"legacy","ordinal":0,"expected":null,"deleted":true,"payload":null}]');
     raise exception 'Legacy Prep writer was not fenced';
   exception when invalid_parameter_value then null; end;
+  begin
+    perform * from desk_private.prep_proposals;
+    raise exception 'Private proposals table unexpectedly readable';
+  exception when insufficient_privilege then null; end;
+  begin
+    insert into desk_private.prep_proposals(
+      user_id,proposal_id,proposal_seq,status,version,snapshot_id,snapshot_observed_at,snapshot_week,
+      term_id,target_week,summary,operation_count,created_at,created_by,save_operation_id,
+      request,read_set,preview,effects
+    ) values (
+      current_setting('desk_test.user_a')::uuid,gen_random_uuid(),1,'applied',1,gen_random_uuid(),now(),date '2026-12-28',
+      'term','2027-01-04','forged',1,now(),current_setting('desk_test.user_a')::uuid,gen_random_uuid(),
+      '{}','{}','{}','{}'
+    );
+    raise exception 'Private proposals table unexpectedly writable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.set_dot_proposal_writes(current_setting('desk_test.user_a')::uuid,false);
+    raise exception 'Dot pause switch unexpectedly executable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.dot_parse_proposal('{}');
+    raise exception 'Dot parser helper unexpectedly executable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.dot_crop_read_set('{}'::jsonb,'{}'::jsonb);
+    raise exception 'Dot read-set helper unexpectedly executable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.dot_check_read_set(current_setting('desk_test.user_a')::uuid,'term','{}'::jsonb);
+    raise exception 'Dot read-set checker unexpectedly executable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.dot_simulate_proposal(
+      current_setting('desk_test.user_a')::uuid,'{}'::jsonb,gen_random_uuid(),
+      date '2026-12-28',date '2026-12-28',now(),'Asia/Shanghai');
+    raise exception 'Dot simulator helper unexpectedly executable';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform desk_private.desk_commit_v2(gen_random_uuid(),
+      '[{"kind":"prep_proposals","id":"forged","ordinal":0,"expected":null,"deleted":false,"payload":{}}]',
+      '{"type":"restore","actions":[]}');
+    raise exception 'Forged prep_proposals entity kind accepted';
+  exception when invalid_parameter_value then null; end;
+  begin
+    perform public.desk_dot_command(gen_random_uuid(),
+      '{"type":"apply","proposalId":"550e8400-e29b-41d4-a716-446655440000","expectedVersion":1,"changes":[]}');
+    raise exception 'Raw changes unexpectedly accepted by desk_dot_command';
+  exception when invalid_parameter_value then null; end;
+  begin
+    perform public.desk_dot_command(gen_random_uuid(),
+      '{"type":"save","proposalJson":"{}","approved":true}');
+    raise exception 'Forged approved flag accepted by desk_dot_command';
+  exception when invalid_parameter_value then null; end;
 end $$;
 select set_config('request.jwt.claim.sub',current_setting('desk_test.user_b'),true);
 do $$ begin
   if public.desk_prep_status()->>'protocol' <> '1' then raise exception 'Cross-account coverage leak'; end if;
   if public.desk_prep_history('term','course',0,0,0)->'events' <> '[]'::jsonb then raise exception 'Cross-account event leak'; end if;
+  if public.desk_dot_proposals(null,20)->>'protocol' <> '1' then raise exception 'Cross-account proposals protocol leak'; end if;
 end $$;
 reset role;
 set local role anon;
@@ -67,6 +122,30 @@ do $$ begin
   begin
     perform public.desk_prep_status();
     raise exception 'Anonymous Prep RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform public.desk_dot_preview('{}');
+    raise exception 'Anonymous Dot preview RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform public.desk_dot_command(gen_random_uuid(),'{"type":"apply"}');
+    raise exception 'Anonymous Dot command RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform public.desk_dot_proposals(null,20);
+    raise exception 'Anonymous Dot proposals list RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform public.desk_dot_proposal(gen_random_uuid());
+    raise exception 'Anonymous Dot proposal detail RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform public.desk_dot_undo_preview(gen_random_uuid());
+    raise exception 'Anonymous Dot undo preview RPC unexpectedly permitted';
+  exception when insufficient_privilege then null; end;
+  begin
+    perform public.desk_dot_receipt(gen_random_uuid());
+    raise exception 'Anonymous Dot receipt RPC unexpectedly permitted';
   exception when insufficient_privilege then null; end;
 end $$;
 reset role;

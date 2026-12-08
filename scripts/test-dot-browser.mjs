@@ -19,6 +19,53 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     try { await status(page).filter({ hasText: '已验证云端数据' }).waitFor(); }
     catch (error) { throw new Error('Dot status: ' + (await status(page).allTextContents()).join(' '), { cause: error }); }
   };
+  const installPendingHold = async page => page.evaluate(() => {
+    const origTx = IDBDatabase.prototype.transaction;
+    let holdNext = false;
+    const held = [];
+    let completedCount = 0;
+    let waitCaptured = null;
+    IDBDatabase.prototype.transaction = function (storeNames, mode, ...rest) {
+      const tx = origTx.call(this, storeNames, mode, ...rest);
+      if (holdNext && this.name === 'hikari-desk-dot-delivery-v1' && (mode === undefined || mode === 'readonly')) {
+        holdNext = false;
+        const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+        let handler = null;
+        let completedEvent = null;
+        let released = false;
+        Object.defineProperty(tx, 'oncomplete', {
+          configurable: true,
+          get: () => handler,
+          set(fn) {
+            handler = fn;
+            if (released && completedEvent) fn?.call(tx, completedEvent);
+          },
+        });
+        held.push(() => {
+          released = true;
+          delete tx.oncomplete;
+          if (completedEvent) handler?.call(tx, completedEvent);
+          else tx.oncomplete = handler;
+        });
+        desc.set.call(tx, event => {
+          completedEvent = event;
+          completedCount += 1;
+          if (waitCaptured) { const r = waitCaptured; waitCaptured = null; r(); }
+          if (released) handler?.call(tx, event);
+        });
+      }
+      return tx;
+    };
+    window.__dotPendingHook = {
+      holdNext() { holdNext = true; },
+      waitCaptured() { return completedCount > 0 ? Promise.resolve() : new Promise(r => { waitCaptured = r; }); },
+      releaseAll() {
+        completedCount = 0;
+        while (held.length) held.shift()();
+      },
+      restore() { IDBDatabase.prototype.transaction = origTx; delete window.__dotPendingHook; },
+    };
+  });
   const dotRoute = '/desk/dot/';
   try {
     const html = await readFile('dist-cloud/desk/dot/index.html','utf8');
@@ -117,6 +164,128 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await login(second,'a@example.test',dotRoute,false);
     await ready(second);
 
+    const proposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:original.revision.snapshotId,
+      termId:original.termId,targetWeek:original.targetWeek,summary:'合成跨设备审核',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{title:'合成审核后标题'},reason:'合成练习'}]};
+    const input = first.locator('[data-proposal-input]');
+    await button(first,'proposal-template').click();
+    const template = JSON.parse(await input.inputValue());
+    assert.equal(template.schemaVersion,1);
+    assert.equal(template.snapshotId,original.revision.snapshotId);
+    assert.equal(template.termId,original.termId);
+    assert.equal(template.targetWeek,original.targetWeek);
+    // Probe 1: stale error pending() read must not overwrite a newer confirmed receipt.
+    await installPendingHold(first);
+    await first.evaluate(() => window.__dotPendingHook.holdNext());
+    await input.fill(JSON.stringify({...proposal,snapshotId:crypto.randomUUID()}));
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-delivery-state]').filter({hasText:'snapshotId 不一致'}).waitFor();
+    await first.evaluate(() => window.__dotPendingHook.waitCaptured());
+    const proposalText = JSON.stringify(proposal);
+    await first.locator('[data-proposal-file]').setInputFiles({name:'synthetic.json',mimeType:'application/json',
+      buffer:Buffer.from(proposalText)});
+    await first.waitForFunction(expected => document.querySelector('[data-proposal-input]')?.value === expected, proposalText);
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').click();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    await first.evaluate(async () => {
+      window.__dotPendingHook.releaseAll();
+      await new Promise(r => setTimeout(r, 0));
+      window.__dotPendingHook.restore();
+    });
+    assert.match(await first.locator('[data-delivery-state]').innerText(), /已核对云端回执/);
+    assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /snapshotId 不一致/);
+    await button(second,'list-proposals').click();
+    await button(second,'open-proposal').click();
+    await button(second,'apply-proposal').waitFor();
+    if (artifactDir) {
+      await mkdir(artifactDir,{recursive:true});
+      await second.locator('[data-proposal-detail]').screenshot({path:join(artifactDir,'dot-pending-review.png')});
+    }
+    const sent = [];
+    second.on('request',req => {
+      if(req.url().endsWith('/desk_dot_command')) sent.push(req.postDataJSON().operation_id);
+    });
+    // Probe 2: stale null pending() from earlier 503 must not hide recover-dot created by newer command failure.
+    await installPendingHold(second);
+    await second.evaluate(() => window.__dotPendingHook.holdNext());
+    await second.route('**/rest/v1/rpc/desk_dot_proposals', route => route.fulfill({status:503,json:{message:'synthetic list-503'}}), {times:1});
+    await button(second,'list-proposals').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'synthetic list-503'}).waitFor();
+    await second.evaluate(() => window.__dotPendingHook.waitCaptured());
+    await second.route('**/rest/v1/rpc/desk_dot_command',async route => {
+      assert.equal((await route.fetch()).status(),200);
+      await route.abort();
+    },{times:1});
+    second.once('dialog',d => d.accept());
+    await button(second,'apply-proposal').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'提交结果未知'}).waitFor();
+    await button(second,'recover-dot').waitFor({state:'visible'});
+    await second.evaluate(async () => {
+      window.__dotPendingHook.releaseAll();
+      await new Promise(r => setTimeout(r, 0));
+      window.__dotPendingHook.restore();
+    });
+    assert.equal(await button(second,'recover-dot').isVisible(), true);
+    assert.match(await second.locator('[data-delivery-state]').innerText(), /提交结果未知/);
+    await second.reload();
+    await ready(second);
+    await button(second,'recover-dot').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    assert.equal(sent.length,2);
+    assert.equal(sent[0],sent[1]);
+    assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title,'合成审核后标题');
+    await button(second,'preview-undo').click();
+    await second.getByLabel('撤销理由').fill('合成安全撤销');
+    await button(second,'undo-proposal').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'已撤销'}).waitFor();
+    assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title,
+      original.prep.tasks.find(t => t.id==='rolling-target').title);
+    // Reject flow + committed-but-readback-failed recovery on second device using a fresh binding.
+    first.once('dialog', d => d.accept());
+    await button(first,'bind').click();
+    await ready(first);
+    const freshOriginal = await json(first);
+    assert.ok(freshOriginal.revision.snapshotId && freshOriginal.revision.snapshotId !== original.revision.snapshotId);
+    // Probe BR-1 (P1-2): same-tab bound preview/save with URL in notes must normalize redaction consistently
+    // without false diff mismatch, while keeping rendered preview/detail redacted.
+    const urlProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
+      termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成含链接备注提案',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{notes:'复习讲义见 https://example.test/calc-notes-ch3'},reason:'附参考链接 https://example.test/ref'}]};
+    await input.fill(JSON.stringify(urlProposal));
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').waitFor({state:'visible'});
+    assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /原快照模拟与云端业务差异不一致/);
+    const urlPreviewHtml = await first.locator('[data-proposal-preview]').innerHTML();
+    assert.match(urlPreviewHtml, /\[链接或凭据已省略\]/);
+    assert.doesNotMatch(urlPreviewHtml, /example\.test\/calc-notes-ch3|example\.test\/ref/);
+    await button(first,'save-proposal').click();
+    await first.locator('[data-proposal-detail]').filter({hasText:'合成含链接备注提案'}).waitFor();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    assert.doesNotMatch(await first.locator('[data-proposal-detail]').innerHTML(), /example\.test\/calc-notes-ch3|example\.test\/ref/);
+
+    const rejectProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
+      termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{title:'不应生效的标题'},reason:'合成拒绝测试'}]};
+    await input.fill(JSON.stringify(rejectProposal));
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').click();
+    await first.locator('[data-proposal-detail]').filter({hasText:'合成拒绝与复读恢复'}).waitFor();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    await button(second,'list-proposals').click();
+    await second.getByRole('button',{name:'待审核 · 合成拒绝与复读恢复',exact:true}).click();
+    await button(second,'reject-proposal').waitFor();
+    await second.getByLabel('拒绝理由').fill('合成拒绝理由');
+    await second.route('**/rest/v1/rpc/desk_dot_proposal', route => route.fulfill({status:503,json:{message:'synthetic readback outage'}}), {times:1});
+    await button(second,'reject-proposal').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'服务器已提交，复读失败'}).waitFor();
+    await second.reload();
+    await ready(second);
+    await button(second,'recover-dot').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'已拒绝'}).waitFor();
+    assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title,
+      original.prep.tasks.find(t => t.id==='rolling-target').title);
+    console.log('Dot proposal template, file, frozen binding, second-device approval/reject, lost response/readback recovery and undo verified.');
     if (artifactDir) await mkdir(artifactDir,{recursive:true});
     for (const [name,page] of [['desktop',first],['mobile',second]]) {
       for (const theme of ['light','dark']) {
@@ -125,8 +294,71 @@ export async function testDotBrowser({ browser, devices, base, login }) {
         if (artifactDir) await page.screenshot({path:join(artifactDir,`dot-${name}-${theme}.jpg`),fullPage:true,quality:80});
       }
     }
+    // Probe 3: in-flight async operation started before refresh() must not pollute post-refresh feedback.
+    let releaseStaleList;
+    let listInFlight;
+    const listHit = new Promise(r => { listInFlight = r; });
+    await first.route('**/rest/v1/rpc/desk_dot_proposals', async route => {
+      listInFlight();
+      await new Promise(r => { releaseStaleList = r; });
+      await route.fulfill({status:503,json:{message:'stale-before-refresh-503'}});
+    }, {times:1});
+    const staleListResponse = first.waitForResponse(
+      res => res.url().endsWith('/rpc/desk_dot_proposals') && res.status() === 503
+    );
+    await button(first,'list-proposals').click();
+    await listHit;
+    await button(first,'refresh').click();
+    await ready(first);
+    releaseStaleList();
+    await (await staleListResponse).finished();
+    await first.evaluate(() => new Promise(r => setTimeout(r, 0)));
+    assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /stale-before-refresh-503/);
+
+    // Probe 4a: oversize file, invalid UTF-8 (Chinese error), busy-time file select, and same-name reselection.
+    const fileInput = first.locator('[data-proposal-file]');
+    await fileInput.setInputFiles({name:'too-big.json',mimeType:'application/json',buffer:Buffer.alloc(262_145, 0x61)});
+    await first.locator('[data-delivery-state]').filter({hasText:'文件超过 256 KiB'}).waitFor();
+    assert.equal(await fileInput.evaluate(el => el.value), '');
+    await fileInput.setInputFiles({name:'bad-utf8.json',mimeType:'application/json',buffer:Buffer.from([0xff, 0xfe, 0x00])});
+    await first.locator('[data-delivery-state]').filter({hasText:'不是有效的 UTF-8'}).waitFor();
+    assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /TextDecoder/);
+    assert.equal(await fileInput.evaluate(el => el.value), '');
+    const beforeBusyText = await input.inputValue();
+    let releaseBusyList;
+    let busyListHitResolve;
+    const busyListHit = new Promise(r => { busyListHitResolve = r; });
+    await first.route('**/rest/v1/rpc/desk_dot_proposals', async route => {
+      busyListHitResolve();
+      await new Promise(r => { releaseBusyList = r; });
+      await route.continue();
+    }, {times:1});
+    await button(first,'list-proposals').click();
+    await busyListHit;
+    await fileInput.setInputFiles({name:'during-busy.json',mimeType:'application/json',buffer:Buffer.from('{"ignored":true}')});
+    await first.locator('[data-delivery-state]').filter({hasText:'当前操作尚未完成'}).waitFor();
+    assert.equal(await fileInput.evaluate(el => el.value), '');
+    assert.equal(await input.inputValue(), beforeBusyText);
+    releaseBusyList();
+    await first.locator('[data-proposal-list] ul').waitFor();
+    const retryText = JSON.stringify({...rejectProposal, proposalId:crypto.randomUUID(), summary:'同名重选成功'});
+    await fileInput.setInputFiles({name:'during-busy.json',mimeType:'application/json',buffer:Buffer.from(retryText)});
+    await first.waitForFunction(expected => document.querySelector('[data-proposal-input]')?.value === expected, retryText);
+    assert.equal(await fileInput.evaluate(el => el.value), '');
+
+    // Probe 4b: held dot.pending() resolving after logout must not leak into signed-out DOM or throw.
+    await installPendingHold(first);
+    await first.evaluate(() => window.__dotPendingHook.holdNext());
+    await button(first,'refresh').click();
+    await first.evaluate(() => window.__dotPendingHook.waitCaptured());
     await first.getByRole('button',{name:'退出登录',exact:true}).click();
     await first.getByRole('heading',{name:'登录账户'}).waitFor();
+    await first.evaluate(async () => {
+      if (!window.__dotPendingHook) return;
+      window.__dotPendingHook.releaseAll();
+      await new Promise(r => setTimeout(r, 0));
+      window.__dotPendingHook.restore();
+    });
     assert.equal(await first.locator('[data-task-id]').count(),0);
     assert.equal(await first.locator('[data-dot-json]').count(),0);
     assert.equal(normalReads,0);

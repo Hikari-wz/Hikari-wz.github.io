@@ -60,6 +60,7 @@ try {
   await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], data))]);
   await a.query('commit');
   await observer.query('select desk_private.enable_rolling_prep($1)', [userA]);
+  await observer.query('select desk_private.set_dot_proposal_writes($1,true)', [userA]);
   const [pidA, pidB] = await Promise.all([a, b].map(async client =>
     (await client.query('select pg_backend_pid() as pid')).rows[0].pid));
   assert.notEqual(pidA, pidB);
@@ -163,6 +164,84 @@ try {
   assert.deepEqual({ count, original, last }, { count: 50, original: true, last: true });
   console.log('Dot binding race at 49/50: one physical connection created the last binding and the other was refused.');
 
+  const command = async (connection, id, payload) => (await connection.query(
+    'select public.desk_dot_command($1,$2) as result', [id, JSON.stringify(payload)])).rows[0].result;
+  async function save(connection, observation, operations) {
+    const proposalId = randomUUID();
+    await command(connection, randomUUID(), { type: 'save', proposalJson: JSON.stringify({
+      schemaVersion: 1, proposalId, termId: observation.termId, targetWeek: observation.targetWeek,
+      snapshotId: observation.snapshotId, summary: 'Synthetic proposal', operations,
+    }) });
+    return { type: 'apply', proposalId, expectedVersion: 1 };
+  }
+  const edit = (taskId, title) => ({ action: 'edit', taskId, fields: { title }, reason: 'Synthetic edit' });
+  await begin(a);
+  const batch = await save(a, consistent, [edit(right.id, 'Batch B'), edit(third.id, 'Batch C')]);
+  const rival = await save(a, consistent, [edit(right.id, 'Competing edit')]);
+  await a.query('commit');
+  const pendingState = await counts();
+  // Fail the second event after the entity changes and first event have run.
+  await observer.query(`create function public.test_last_event() returns trigger language plpgsql as $$
+    begin if new.item_index=1 then raise exception 'synthetic final event failure'; end if; return new; end $$;
+    create trigger test_last_event before insert on desk_private.prep_events
+    for each row execute function public.test_last_event()`);
+  const batchId = randomUUID();
+  await begin(a);
+  await assert.rejects(command(a, batchId, batch), /synthetic final event failure/);
+  await a.query('rollback');
+  assert.deepEqual(await counts(), pendingState);
+  assert.equal((await observer.query('select status from desk_private.prep_proposals where proposal_id=$1',
+    [batch.proposalId])).rows[0].status, 'pending');
+  await observer.query('drop trigger test_last_event on desk_private.prep_events');
+  await begin(a);
+  await begin(b);
+  const receipt = await command(a, batchId, batch);
+  const loser = assert.rejects(command(b, randomUUID(), rival), { code: '40001' });
+  await waitForB();
+  await a.query('commit');
+  await loser;
+  await b.query('rollback');
+  const appliedState = await counts();
+  assert.equal(+appliedState.events, +pendingState.events + 2);
+  assert.equal(+appliedState.receipts, +pendingState.receipts + 1);
+  assert.deepEqual(appliedState.rows.map(([id,version]) => [id, version]),
+    pendingState.rows.map(([id,version]) => [id, version + Number(id !== left.id)]));
+  await begin(a);
+  await begin(b);
+  const undoId = randomUUID();
+  const undo = { type: 'undo', proposalId: batch.proposalId, expectedVersion: receipt.version, reason: 'Restore' };
+  const undone = await command(a, undoId, undo);
+  const same = command(b, undoId, undo);
+  await waitForB();
+  await a.query('commit');
+  assert.deepEqual(await same, undone);
+  await b.query('commit');
+  const restored = await counts();
+  assert.equal(+restored.events, +appliedState.events + 2);
+  assert.equal(+restored.receipts, +appliedState.receipts + 1);
+  console.log('Dot final-event rollback, competing approvals and identical undo UUID replay passed.');
+
+  // Bind again after compensation, then race an ordinary completion against approval.
+  await observer.query("update desk_private.dot_snapshots set expires_at=clock_timestamp()-interval '1 second' where id=$1",[lastBinding]);
+  await begin(a);
+  const fresh = (await a.query('select public.desk_dot_read(null,null,true) as s')).rows[0].s;
+  const pendingEdit = await save(a, fresh, [edit(third.id,'Must not overwrite completion')]);
+  await a.query('commit');
+  const live = fresh.rows.find(row => row.kind === 'prepTasks' && row.id === third.id);
+  await begin(a);
+  await begin(b);
+  await v2(a,randomUUID(),[change(third.id,live.version,{...live.payload,done:true})],
+    [{id:third.id,expected:live.version,action:'complete'}]);
+  const refused = assert.rejects(command(b,randomUUID(),pendingEdit),{code:'40001'});
+  await waitForB();
+  await a.query('commit');
+  await refused;
+  await b.query('rollback');
+  const completed = await counts();
+  assert.equal(completed.rows.find(([id]) => id === third.id)[2].done,true);
+  assert.equal(+completed.events,+restored.events+1);
+  assert.equal(+completed.receipts,+restored.receipts+2); // save and ordinary completion
+  console.log('Ordinary completion won the account lock, pending approval preserved the completion.');
   const { redacted } = (await observer.query('select desk_private.dot_redact(to_jsonb($1::text)) as redacted',
     ["保留'HTTPS://example.test/signed?token=synthetic'与普通 don't 文本"])).rows[0];
   assert.equal(redacted, "保留'[链接或凭据已省略]'与普通 don't 文本");
@@ -211,6 +290,7 @@ try {
   await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], scale))]);
   await a.query('commit');
   await observer.query('select desk_private.enable_rolling_prep($1)', [userB]);
+  await observer.query('select desk_private.set_dot_proposal_writes($1,true)', [userB]);
   async function scaleBytes() {
     await a.query('begin');
     await a.query('set local role authenticated');
@@ -261,6 +341,34 @@ try {
   assert.ok(dot.historySummary.length < 30);
   assert.equal(dot.upper, 5001);
   await a.query('commit');
+  // Populate the capacity fixture from a validated pending proposal with its full detail.
+  await begin(b, userB);
+  const seed = await save(b, dot, [edit('size-task-0', 'Scale fixture edit')]);
+  await b.query('commit');
+  await observer.query(`insert into desk_private.prep_proposals
+    select (jsonb_populate_record(null::desk_private.prep_proposals,
+      to_jsonb(p) || jsonb_build_object('proposal_id',ids.id,'proposal_seq',seq,
+        'request',jsonb_set(p.request,'{proposalId}',to_jsonb(ids.id)),
+        'save_operation_id',gen_random_uuid()))).*
+    from desk_private.prep_proposals p cross join
+      (select seq,gen_random_uuid() as id from generate_series(2,200) seq) ids
+    where p.user_id=$1 and p.proposal_id=$2`, [userB,seed.proposalId]);
+  await begin(b,userB);
+  let beforeSeq = null;
+  const seen = new Set();
+  do {
+    const page = (await b.query('select public.desk_dot_proposals($1,50) as page',[beforeSeq])).rows[0].page;
+    assert.equal(page.proposals.length,50);
+    for (const item of page.proposals) {
+      assert.equal(item.effects,undefined);
+      seen.add(item.proposalId);
+    }
+    beforeSeq = page.hasMore ? page.nextBeforeSeq : null;
+  } while (beforeSeq !== null);
+  assert.equal(seen.size,200);
+  await b.query('commit');
+  assert.deepEqual(await scaleBytes(),snapshot);
+  console.log('200 full proposal records paginated once each, ordinary snapshot identical.');
   await begin(b, userA);
   assert.equal((await b.query('select public.desk_dot_binding($1) as binding',[dot.snapshotId])).rows[0].binding,null);
   await b.query('commit');
@@ -300,6 +408,105 @@ try {
   assert.equal((await observer.query('select count(*)::int as count from desk_private.dot_snapshots where user_id=$1',
     [userB])).rows[0].count,1);
   console.log('Dot snapshot over 64 MiB returned capacity status without a new binding. Fixed-bound history remained readable.');
+
+  // Phase 3 review regressions on real PostgreSQL: PG-1, PG-2, PG-3, PG-4b.
+  const reviewUser = randomUUID();
+  await observer.query('insert into auth.users values($1)', [reviewUser]);
+  const reviewFixture = academic();
+  const pgDates = (await observer.query(`
+    with w as (select date_trunc('week', (clock_timestamp() at time zone 'Asia/Shanghai') + interval '14 days')::date as cur)
+    select to_char(cur, 'YYYY-MM-DD') as cur,
+      to_char(cur + 7, 'YYYY-MM-DD') as nxt,
+      to_char(cur - 35, 'YYYY-MM-DD') as term_from,
+      to_char(cur + 63, 'YYYY-MM-DD') as term_through
+    from w
+  `)).rows[0];
+  const pgCurrentWeek = pgDates.cur;
+  const pgTargetWeek = pgDates.nxt;
+  const pgSundayIso = new Date(Date.parse(pgCurrentWeek + 'T00:00:00Z') + 6 * 86_400_000 + 13 * 3_600_000).toISOString();
+  const pgMondayIso = new Date(Date.parse(pgTargetWeek + 'T00:00:00Z')).toISOString();
+  const legacyUpperUuid = 'DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD';
+  reviewFixture.term.from = pgDates.term_from;
+  reviewFixture.term.through = pgDates.term_through;
+  reviewFixture.data.settings.timezone = 'Asia/Shanghai';
+  reviewFixture.data.prepTasks = [
+    { id: 'c1-done', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '已完成历史项', notes: '', done: true, position: 1 },
+    { id: 'c1-collide', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '同位未完成项', notes: '', done: false, position: 1 },
+    { id: 'c1-other', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '兄弟无冲突项', notes: '', done: false, position: 2 },
+    { id: 'merge-src', courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '合并来源', notes: '', done: false, position: 0 },
+    { id: legacyUpperUuid, courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '既有大写UUID项', notes: '', done: false, position: 1 },
+  ];
+  await begin(a, reviewUser);
+  await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], reviewFixture.data))]);
+  await a.query('commit');
+  await observer.query('select desk_private.enable_rolling_prep($1)', [reviewUser]);
+  await observer.query('select desk_private.set_dot_proposal_writes($1,true)', [reviewUser]);
+  await observer.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1', [reviewUser, pgSundayIso]);
+
+  await begin(a, reviewUser);
+  const pgSundayObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  const pg1SameRaw = JSON.stringify({
+    schemaVersion: 1, proposalId: randomUUID(), termId: reviewFixture.term.id, targetWeek: pgTargetWeek,
+    snapshotId: pgSundayObs.snapshotId, summary: 'PG-1同周预览',
+    operations: [edit('c1-collide', 'PG-2碰撞项编辑')],
+  });
+  const pg1Same = (await a.query('select public.desk_dot_preview($1) as r', [pg1SameRaw])).rows[0].r;
+  assert.equal(pg1Same.ok, true);
+  assert.equal(pg1Same.snapshot.snapshotWeek, pgCurrentWeek);
+  assert.equal(pg1Same.snapshot.crossWeek, false);
+  await a.query('commit');
+
+  await observer.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1', [reviewUser, pgMondayIso]);
+  await begin(a, reviewUser);
+  // PG-1 cross-week + PG-2 colliding-task edit preview/save/detail/apply/undo
+  const pg1Cross = (await a.query('select public.desk_dot_preview($1) as r', [pg1SameRaw])).rows[0].r;
+  assert.equal(pg1Cross.ok, true);
+  assert.equal(pg1Cross.snapshot.snapshotWeek, pgCurrentWeek);
+  assert.equal(pg1Cross.snapshot.serverWeek, pgTargetWeek);
+  assert.equal(pg1Cross.snapshot.crossWeek, true);
+  const pg2Pid = JSON.parse(pg1SameRaw).proposalId;
+  await command(a, randomUUID(), { type: 'save', proposalJson: pg1SameRaw, expectedEffects: pg1Cross.effects });
+  const pg2Detail = (await a.query('select public.desk_dot_proposal($1) as r', [pg2Pid])).rows[0].r;
+  assert.equal(pg2Detail.stale, false);
+  const pg2Applied = await command(a, randomUUID(), { type: 'apply', proposalId: pg2Pid, expectedVersion: 1 });
+  assert.equal(pg2Applied.status, 'applied');
+  const pg2UndoPrev = (await a.query('select public.desk_dot_undo_preview($1) as r', [pg2Pid])).rows[0].r;
+  assert.equal(pg2UndoPrev.canUndo, true);
+  await command(a, randomUUID(), { type: 'undo', proposalId: pg2Pid, expectedVersion: 2, reason: 'PG-2撤销' });
+
+  // PG-3 sibling edit in colliding group apply/undo + colliding reorder still rejected
+  const pgMonObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  await a.query('commit');
+  await begin(a, reviewUser);
+  await assert.rejects(a.query('select public.desk_dot_preview($1)', [JSON.stringify({
+    schemaVersion: 1, proposalId: randomUUID(), termId: reviewFixture.term.id, targetWeek: pgTargetWeek,
+    snapshotId: pgMonObs.snapshotId, summary: '碰撞组重排应拒绝',
+    operations: [{ action: 'reorder', courseId: 'school-1', week: pgTargetWeek, taskIds: ['c1-other', 'c1-collide'], reason: '碰撞重排' }],
+  })]), { code: '22023' });
+  await a.query('rollback');
+  await begin(a, reviewUser);
+  const pg3Apply = await save(a, pgMonObs, [edit('c1-other', 'PG-3兄弟项编辑')]);
+  const pg3Applied = await command(a, randomUUID(), pg3Apply);
+  assert.equal(pg3Applied.status, 'applied');
+  const pg3UndoPrev = (await a.query('select public.desk_dot_undo_preview($1) as r', [pg3Apply.proposalId])).rows[0].r;
+  assert.equal(pg3UndoPrev.canUndo, true);
+  await command(a, randomUUID(), { type: 'undo', proposalId: pg3Apply.proposalId, expectedVersion: 2, reason: 'PG-3撤销' });
+
+  // PG-4b uppercase UUID create + merge.targetTaskId + legacy uppercase UUID edit & undo
+  const pgFreshObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  const pgUpperNew = randomUUID().toUpperCase();
+  const pg4Apply = await save(a, pgFreshObs, [
+    { action: 'create', taskId: pgUpperNew, courseId: 'school-0', week: pgTargetWeek, title: 'PG-4b新建', estimateMinutes: 30, reason: '新建' },
+    { action: 'merge', taskId: 'merge-src', targetTaskId: pgUpperNew, reason: '合并到大写UUID' },
+    edit(legacyUpperUuid, 'PG-4b既有大写UUID编辑'),
+  ]);
+  const pg4Applied = await command(a, randomUUID(), pg4Apply);
+  assert.equal(pg4Applied.status, 'applied');
+  const pg4UndoPrev = (await a.query('select public.desk_dot_undo_preview($1) as r', [pg4Apply.proposalId])).rows[0].r;
+  assert.equal(pg4UndoPrev.canUndo, true);
+  await command(a, randomUUID(), { type: 'undo', proposalId: pg4Apply.proposalId, expectedVersion: 2, reason: 'PG-4b撤销' });
+  await a.query('commit');
+  console.log('Phase 3 review regressions PG-1, PG-2, PG-3, PG-4b passed on real PostgreSQL.');
 } finally {
   await Promise.allSettled(clients.map(client => client.end()));
   if (created) await admin.query('drop database ' + name);

@@ -1,3 +1,4 @@
+import { dotCommands } from '../dot/commands.ts';
 import type { DeskData } from '../academic/model.ts';
 import { settle, reconcileUpdate } from '../academic/review.ts';
 import { assertValid, reconcileReferences, type StudyRepository } from '../study/storage.ts';
@@ -77,7 +78,8 @@ type SkippedTask = { id: string; reason: 'missing' | 'terminal' | 'done' | 'scop
 type CommandReceipt = { skipped: SkippedTask[] };
 type WriteResult = { data: DeskData; outcome: WriteOutcome; skipped?: SkippedTask[] };
 export type { PrepStatus } from './cache.ts';
-type CloudRepository = StudyRepository & {
+export type CloudRepository = StudyRepository & {
+  dot: ReturnType<typeof dotCommands>;
   verifiedRead(termId: string | null, targetWeek: string | null, bind?: boolean): Promise<VerifiedRead>;
   updateWithOutcome(change: Update, onLocalCommit?: OnLocalCommit, prep?: PrepWrite): Promise<WriteResult>;
   merge(expected: DeskData, approved: DeskData, tombstones: Entity[], rolling?: boolean): Promise<DeskData>;
@@ -308,6 +310,17 @@ export async function openCloudRepository(): Promise<CloudRepository> {
     });
   return {
     read,
+    dot: dotCommands(user, check, async () => {
+      if (!navigator.onLine) throw new Error('请联网后核对云端数据。');
+      const cache = await cacheRead(user);
+      const queue = await commandsRead(user);
+      if (cache.pending.length) await synchronize(user, cache, false);
+      if (queue.pending.length) await synchronizeCommands(user, queue, cache);
+      await check();
+      if (cache.conflict || queue.conflict || cache.pending.length || queue.pending.length) {
+        throw new Error('请先到数据中心导出并处理待同步修改。');
+      }
+    }),
     verifiedRead: (termId, targetWeek, bind = false) => exclusive(user, async () => {
       await check();
       const cache = await cacheRead(user);
