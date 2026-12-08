@@ -26,8 +26,9 @@ export interface Observation {
 
 // Sources can contain pasted links or credentials. Keep textual context without
 // forwarding addresses, bearer credentials, or recognized token forms.
+// Start URL schemes at token boundaries so long plain notes are scanned once.
 export const snapshotText = (text: string) => text.replace(
-  /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>"'，。；）]+|\bBearer\s+[A-Za-z0-9._~+/-]+=*|\beyJ[\w-]+\.[\w-]+\.[\w-]+|\b(?:sb_(?:secret|publishable)_|sk-|gh[pousr]_|github_pat_)[\w-]+/gi,
+  /(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/|\bwww\.)[^\s<>"'，。；）]+|\bBearer\s+[A-Za-z0-9._~+/-]+=*|\beyJ[\w-]+\.[\w-]+\.[\w-]+|\b(?:sb_(?:secret|publishable)_|sk-|gh[pousr]_|github_pat_)[\w-]+/gi,
   '[链接或凭据已省略]',
 );
 

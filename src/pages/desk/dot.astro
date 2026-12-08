@@ -27,7 +27,7 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
           <div data-dot-binding aria-live="polite"></div>
           <div data-dot-summary></div>
           <div class="dot-export" data-dot-export hidden>
-            <label class="study-field">快照 JSON<textarea readonly rows="6" data-dot-json></textarea></label>
+            <label class="study-field">快照 JSON<textarea readonly rows="6" wrap="off" data-dot-json></textarea></label>
             <div class="study-actions">
               <button class="study-action" type="button" data-action="copy">复制 JSON</button>
               <button class="study-action" type="button" data-action="download">下载 JSON</button>

@@ -135,7 +135,7 @@ async function mount(root: HTMLElement) {
         if (!task) continue;
         const row = element('li', `${label(task.courseId)} · ${task.title} · ${task.done ? '已完成' : task.disposition === 'active' ? '未完成' : statuses[task.disposition]} · ${task.originBasis === 'observed' ? '首次观察周' : '原定周'} ${task.originalWeek} · 执行周 ${task.week} · 估时 ${task.estimateMinutes === null ? '未知' : task.estimateMinutes + ' 分钟'}`);
         row.dataset.taskId = id;
-        if (task.notes) row.append(element('p', task.notes));
+        if (task.notes) row.append(details('任务说明', element('p', task.notes)));
         list.append(row);
       }
       if (!list.children.length) list.append(element('li', '无记录'));

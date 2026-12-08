@@ -15,7 +15,10 @@ export async function testDotBrowser({ browser, devices, base, login }) {
   const status = page => page.locator('[data-dot-status]');
   const json = page => page.locator('[data-dot-json]').inputValue().then(JSON.parse);
   const button = (page,action) => page.locator(`[data-action="${action}"]`);
-  const ready = page => status(page).filter({ hasText: '已验证云端数据' }).waitFor();
+  const ready = async page => {
+    try { await status(page).filter({ hasText: '已验证云端数据' }).waitFor(); }
+    catch (error) { throw new Error('Dot status: ' + (await status(page).allTextContents()).join(' '), { cause: error }); }
+  };
   const dotRoute = '/desk/dot/';
   try {
     const html = await readFile('dist-cloud/desk/dot/index.html','utf8');
@@ -93,8 +96,10 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await ready(first);
     await login(second,'b@example.test',dotRoute,false);
     await ready(second);
-    assert.ok((await json(second)).prep.tasks.every(item => item.id !== 'rolling-target'));
-    assert.equal((await json(second)).revision.snapshotId,null);
+    const otherAccount = await json(second);
+    assert.equal(otherAccount.prep.tasks.length,500);
+    assert.ok(otherAccount.prep.tasks.every(item => item.id.startsWith('scale-task-') && item.notes.length === 10_000));
+    assert.equal(otherAccount.revision.snapshotId,null);
     await second.getByRole('button',{name:'退出登录',exact:true}).click();
     await second.getByRole('heading',{name:'登录账户'}).waitFor();
     await login(second,'a@example.test',dotRoute,false);
