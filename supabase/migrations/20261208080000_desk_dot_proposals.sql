@@ -398,6 +398,7 @@ declare
   v_ids jsonb;
   v_raw_id jsonb;
   v_norm_id text;
+  v_norm_target text;
   v_seen text[];
   v_action text;
   v_idx integer := 0;
@@ -470,8 +471,9 @@ begin
           raise exception '第 % 项 reschedule 字段无效。', v_idx + 1
             using errcode = '22023', detail = format('$.operations[%s]', v_idx);
         end if;
+        v_norm_id := case when (v_op->>'taskId') ~* v_uuid_re then lower(v_op->>'taskId') else v_op->>'taskId' end;
         v_clean_op := jsonb_build_object('action','reschedule','reason',v_op->>'reason',
-          'taskId',v_op->>'taskId','targetWeek',v_op->>'targetWeek');
+          'taskId',v_norm_id,'targetWeek',v_op->>'targetWeek');
 
       when 'create' then
         if v_op - array['action','reason','taskId','courseId','week','title','notes','estimateMinutes'] <> '{}'::jsonb
@@ -534,20 +536,26 @@ begin
           v_clean_fields := v_clean_fields || jsonb_build_object('estimateMinutes',
             case when v_fields->'estimateMinutes' = 'null'::jsonb then null::int else (v_fields->>'estimateMinutes')::numeric::int end);
         end if;
+        v_norm_id := case when (v_op->>'taskId') ~* v_uuid_re then lower(v_op->>'taskId') else v_op->>'taskId' end;
         v_clean_op := jsonb_build_object('action','edit','reason',v_op->>'reason',
-          'taskId',v_op->>'taskId','fields',v_clean_fields);
+          'taskId',v_norm_id,'fields',v_clean_fields);
 
       when 'merge' then
         if v_op - array['action','reason','taskId','targetTaskId'] <> '{}'::jsonb
           or not (v_op ?& array['action','reason','taskId','targetTaskId'])
           or jsonb_typeof(v_op->'taskId') <> 'string' or (v_op->>'taskId') !~ v_id_re
-          or jsonb_typeof(v_op->'targetTaskId') <> 'string' or (v_op->>'targetTaskId') !~ v_id_re
-          or (v_op->>'taskId') = (v_op->>'targetTaskId') then
+          or jsonb_typeof(v_op->'targetTaskId') <> 'string' or (v_op->>'targetTaskId') !~ v_id_re then
+          raise exception '第 % 项 merge 字段无效。', v_idx + 1
+            using errcode = '22023', detail = format('$.operations[%s]', v_idx);
+        end if;
+        v_norm_id := case when (v_op->>'taskId') ~* v_uuid_re then lower(v_op->>'taskId') else v_op->>'taskId' end;
+        v_norm_target := case when (v_op->>'targetTaskId') ~* v_uuid_re then lower(v_op->>'targetTaskId') else v_op->>'targetTaskId' end;
+        if v_norm_id = v_norm_target then
           raise exception '第 % 项 merge 字段无效。', v_idx + 1
             using errcode = '22023', detail = format('$.operations[%s]', v_idx);
         end if;
         v_clean_op := jsonb_build_object('action','merge','reason',v_op->>'reason',
-          'taskId',v_op->>'taskId','targetTaskId',v_op->>'targetTaskId');
+          'taskId',v_norm_id,'targetTaskId',v_norm_target);
 
       when 'archive' then
         if v_op - array['action','reason','taskId'] <> '{}'::jsonb
@@ -556,7 +564,8 @@ begin
           raise exception '第 % 项 archive 字段无效。', v_idx + 1
             using errcode = '22023', detail = format('$.operations[%s]', v_idx);
         end if;
-        v_clean_op := jsonb_build_object('action','archive','reason',v_op->>'reason','taskId',v_op->>'taskId');
+        v_norm_id := case when (v_op->>'taskId') ~* v_uuid_re then lower(v_op->>'taskId') else v_op->>'taskId' end;
+        v_clean_op := jsonb_build_object('action','archive','reason',v_op->>'reason','taskId',v_norm_id);
 
       when 'reorder' then
         if v_op - array['action','reason','courseId','week','taskIds'] <> '{}'::jsonb
@@ -897,6 +906,7 @@ declare
   v_w text;
   v_g_ids jsonb;
   v_g_vers jsonb;
+  v_uuid_re constant text := '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 begin
   if jsonb_typeof(p_manifest) <> 'object'
     or p_manifest->>'protocol' is distinct from '2'
@@ -951,12 +961,14 @@ begin
             using errcode = '22023';
         end if;
         select r into v_row from jsonb_array_elements(v_rows) r
-          where r->>'kind' = 'prepTasks' and r->>'id' = v_tid and not (r->>'deleted')::boolean;
+          where r->>'kind' = 'prepTasks' and not (r->>'deleted')::boolean
+            and (r->>'id' = v_tid or (v_tid ~* v_uuid_re and lower(r->>'id') = lower(v_tid)))
+          order by (r->>'id' = v_tid) desc, r->>'id' limit 1;
         if v_row is null or v_row->>'courseId' is null or v_row->>'week' is null then
           raise exception '原规划基线中不存在活动任务 "%"，禁止从当前数据库补足读集。', v_tid
             using errcode = '22023', detail = 'DOT_SNAPSHOT_SCOPE';
         end if;
-        v_direct := v_direct || jsonb_build_object(v_tid, (v_row->>'version')::bigint);
+        v_direct := v_direct || jsonb_build_object(v_row->>'id', (v_row->>'version')::bigint);
         if not ((v_row->>'courseId') = any(v_courses)) then v_courses := array_append(v_courses, v_row->>'courseId'); end if;
         if not ((v_row->>'week') = any(v_weeks)) then v_weeks := array_append(v_weeks, v_row->>'week'); end if;
         if not ((v_op->>'targetWeek') = any(v_weeks)) then v_weeks := array_append(v_weeks, v_op->>'targetWeek'); end if;
@@ -971,12 +983,14 @@ begin
             using errcode = '22023';
         end if;
         select r into v_row from jsonb_array_elements(v_rows) r
-          where r->>'kind' = 'prepTasks' and r->>'id' = v_tid and not (r->>'deleted')::boolean;
+          where r->>'kind' = 'prepTasks' and not (r->>'deleted')::boolean
+            and (r->>'id' = v_tid or (v_tid ~* v_uuid_re and lower(r->>'id') = lower(v_tid)))
+          order by (r->>'id' = v_tid) desc, r->>'id' limit 1;
         if v_row is null or v_row->>'courseId' is null or v_row->>'week' is null then
           raise exception '原规划基线中不存在活动任务 "%"，禁止从当前数据库补足读集。', v_tid
             using errcode = '22023', detail = 'DOT_SNAPSHOT_SCOPE';
         end if;
-        v_direct := v_direct || jsonb_build_object(v_tid, (v_row->>'version')::bigint);
+        v_direct := v_direct || jsonb_build_object(v_row->>'id', (v_row->>'version')::bigint);
         if not ((v_row->>'courseId') = any(v_courses)) then v_courses := array_append(v_courses, v_row->>'courseId'); end if;
         if not ((v_row->>'week') = any(v_weeks)) then v_weeks := array_append(v_weeks, v_row->>'week'); end if;
         v_group_pairs := v_group_pairs || jsonb_build_array(jsonb_build_object('courseId', v_row->>'courseId', 'week', v_row->>'week'));
@@ -987,24 +1001,28 @@ begin
             using errcode = '22023';
         end if;
         select r into v_row from jsonb_array_elements(v_rows) r
-          where r->>'kind' = 'prepTasks' and r->>'id' = (v_op->>'taskId') and not (r->>'deleted')::boolean;
+          where r->>'kind' = 'prepTasks' and not (r->>'deleted')::boolean
+            and (r->>'id' = (v_op->>'taskId') or ((v_op->>'taskId') ~* v_uuid_re and lower(r->>'id') = lower(v_op->>'taskId')))
+          order by (r->>'id' = (v_op->>'taskId')) desc, r->>'id' limit 1;
         if v_row is null or v_row->>'courseId' is null or v_row->>'week' is null then
           raise exception '原规划基线中不存在合并来源任务 "%"。', v_op->>'taskId'
             using errcode = '22023', detail = 'DOT_SNAPSHOT_SCOPE';
         end if;
-        v_direct := v_direct || jsonb_build_object(v_op->>'taskId', (v_row->>'version')::bigint);
+        v_direct := v_direct || jsonb_build_object(v_row->>'id', (v_row->>'version')::bigint);
         if not ((v_row->>'courseId') = any(v_courses)) then v_courses := array_append(v_courses, v_row->>'courseId'); end if;
         if not ((v_row->>'week') = any(v_weeks)) then v_weeks := array_append(v_weeks, v_row->>'week'); end if;
         v_group_pairs := v_group_pairs || jsonb_build_array(jsonb_build_object('courseId', v_row->>'courseId', 'week', v_row->>'week'));
 
         if not (lower(v_op->>'targetTaskId') = any(v_created)) then
           select r into v_dst_row from jsonb_array_elements(v_rows) r
-            where r->>'kind' = 'prepTasks' and r->>'id' = (v_op->>'targetTaskId') and not (r->>'deleted')::boolean;
+            where r->>'kind' = 'prepTasks' and not (r->>'deleted')::boolean
+              and (r->>'id' = (v_op->>'targetTaskId') or ((v_op->>'targetTaskId') ~* v_uuid_re and lower(r->>'id') = lower(v_op->>'targetTaskId')))
+            order by (r->>'id' = (v_op->>'targetTaskId')) desc, r->>'id' limit 1;
           if v_dst_row is null or v_dst_row->>'courseId' is null or v_dst_row->>'week' is null then
             raise exception '原规划基线中不存在合并目标任务 "%"。', v_op->>'targetTaskId'
               using errcode = '22023', detail = 'DOT_SNAPSHOT_SCOPE';
           end if;
-          v_direct := v_direct || jsonb_build_object(v_op->>'targetTaskId', (v_dst_row->>'version')::bigint);
+          v_direct := v_direct || jsonb_build_object(v_dst_row->>'id', (v_dst_row->>'version')::bigint);
           if not ((v_dst_row->>'courseId') = any(v_courses)) then v_courses := array_append(v_courses, v_dst_row->>'courseId'); end if;
           if not ((v_dst_row->>'week') = any(v_weeks)) then v_weeks := array_append(v_weeks, v_dst_row->>'week'); end if;
           v_group_pairs := v_group_pairs || jsonb_build_array(jsonb_build_object('courseId', v_dst_row->>'courseId', 'week', v_dst_row->>'week'));
@@ -1017,12 +1035,14 @@ begin
         for v_tid in select jsonb_array_elements_text(v_op->'taskIds') loop
           if not (lower(v_tid) = any(v_created)) then
             select r into v_row from jsonb_array_elements(v_rows) r
-              where r->>'kind' = 'prepTasks' and r->>'id' = v_tid and not (r->>'deleted')::boolean;
+              where r->>'kind' = 'prepTasks' and not (r->>'deleted')::boolean
+                and (r->>'id' = v_tid or (v_tid ~* v_uuid_re and lower(r->>'id') = lower(v_tid)))
+              order by (r->>'id' = v_tid) desc, r->>'id' limit 1;
             if v_row is null then
               raise exception '原规划基线中不存在排序任务 "%"。', v_tid
                 using errcode = '22023', detail = 'DOT_SNAPSHOT_SCOPE';
             end if;
-            v_direct := v_direct || jsonb_build_object(v_tid, (v_row->>'version')::bigint);
+            v_direct := v_direct || jsonb_build_object(v_row->>'id', (v_row->>'version')::bigint);
           end if;
         end loop;
     end case;
@@ -1418,6 +1438,7 @@ declare
   v_c_excess integer;
   v_c_reasons jsonb;
   v_past_exam record;
+  v_uuid_re constant text := '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 begin
   if v_target_week < p_exec_week then
     raise exception '提案目标周（%）早于当前周（%），请刷新并新建提案。', v_target_week, p_exec_week
@@ -1538,6 +1559,9 @@ begin
 
       when 'reschedule' then
         v_tid := v_op->>'taskId';
+        if not (v_tasks ? v_tid) and v_tid ~* v_uuid_re then
+          select coalesce((select k from jsonb_object_keys(v_tasks) k where lower(k) = lower(v_tid) order by k limit 1), v_tid) into v_tid;
+        end if;
         if v_substantive ? v_tid then
           raise exception '同一提案不能对任务 "%" 执行多次实质操作。', v_tid
             using errcode = '22023', detail = format('$.operations[%s].taskId', v_idx);
@@ -1622,6 +1646,9 @@ begin
 
       when 'edit' then
         v_tid := v_op->>'taskId';
+        if not (v_tasks ? v_tid) and v_tid ~* v_uuid_re then
+          select coalesce((select k from jsonb_object_keys(v_tasks) k where lower(k) = lower(v_tid) order by k limit 1), v_tid) into v_tid;
+        end if;
         if v_substantive ? v_tid then
           raise exception '同一提案不能对任务 "%" 执行多次实质操作。', v_tid
             using errcode = '22023', detail = format('$.operations[%s].taskId', v_idx);
@@ -1675,7 +1702,13 @@ begin
 
       when 'merge' then
         v_tid := v_op->>'taskId';
+        if not (v_tasks ? v_tid) and v_tid ~* v_uuid_re then
+          select coalesce((select k from jsonb_object_keys(v_tasks) k where lower(k) = lower(v_tid) order by k limit 1), v_tid) into v_tid;
+        end if;
         v_target_id := v_op->>'targetTaskId';
+        if not (v_tasks ? v_target_id) and v_target_id ~* v_uuid_re then
+          select coalesce((select k from jsonb_object_keys(v_tasks) k where lower(k) = lower(v_target_id) order by k limit 1), v_target_id) into v_target_id;
+        end if;
         if v_substantive ? v_tid then
           raise exception '同一提案不能对任务 "%" 执行多次实质操作。', v_tid
             using errcode = '22023', detail = format('$.operations[%s].taskId', v_idx);
@@ -1738,6 +1771,9 @@ begin
 
       when 'archive' then
         v_tid := v_op->>'taskId';
+        if not (v_tasks ? v_tid) and v_tid ~* v_uuid_re then
+          select coalesce((select k from jsonb_object_keys(v_tasks) k where lower(k) = lower(v_tid) order by k limit 1), v_tid) into v_tid;
+        end if;
         if v_substantive ? v_tid then
           raise exception '同一提案不能对任务 "%" 执行多次实质操作。', v_tid
             using errcode = '22023', detail = format('$.operations[%s].taskId', v_idx);
@@ -1810,7 +1846,15 @@ begin
           and val->>'disposition' = 'active'
           and not (val->>'done')::boolean;
 
-        v_req_ids := array(select jsonb_array_elements_text(v_op->'taskIds'));
+        v_req_ids := array(
+          select case
+            when v_tasks ? raw_tid then raw_tid
+            when raw_tid ~* v_uuid_re then coalesce((select k from jsonb_object_keys(v_tasks) k where lower(k) = lower(raw_tid) order by k limit 1), raw_tid)
+            else raw_tid
+          end
+          from jsonb_array_elements_text(v_op->'taskIds') with ordinality as elem(raw_tid, ord)
+          order by elem.ord
+        );
         if cardinality(v_req_ids) <> cardinality(v_movable_ids)
           or exists (select 1 from unnest(v_req_ids) r where not (r = any(v_movable_ids)))
           or exists (select 1 from unnest(v_movable_ids) m where not (m = any(v_req_ids))) then
@@ -2173,6 +2217,7 @@ declare
   v_restored_ids jsonb;
   v_colliding text[];
   v_undo_reason text := coalesce(nullif(btrim(p_reason), ''), '撤销最近一次已应用提案');
+  v_uuid_re constant text := '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 begin
   if p_prop.status <> 'applied' then
     return jsonb_build_object(
@@ -2278,7 +2323,11 @@ begin
       select coalesce(max(op_ord), 0)
       from jsonb_array_elements(p_prop.request->'operations') with ordinality op(val, op_ord)
       where op.val->>'taskId' = ef.value->>'id'
-        or (op.val->>'action' = 'reorder' and (op.val->'taskIds') @> jsonb_build_array(ef.value->>'id'))
+        or ((ef.value->>'id') ~* v_uuid_re and lower(op.val->>'taskId') = lower(ef.value->>'id'))
+        or (op.val->>'action' = 'reorder' and (
+          (op.val->'taskIds') @> jsonb_build_array(ef.value->>'id')
+          or ((ef.value->>'id') ~* v_uuid_re and (op.val->'taskIds') @> jsonb_build_array(lower(ef.value->>'id')))
+        ))
     ) desc, ef.ord desc
   loop
     select * into v_row from public.desk_entities e
@@ -2329,7 +2378,7 @@ begin
     ));
   end loop;
 
-  -- Verify lossless restoration of all touched group orders and absence of position collisions.
+  -- Verify lossless restoration of all touched group orders and absence of position collisions in reordered groups.
   for v_order_rec in select value from jsonb_array_elements(coalesce(p_prop.preview->'groupOrders', '[]'::jsonb)) loop
     select coalesce(jsonb_agg(val->>'id' order by (val->>'position')::bigint, val->>'id'), '[]'::jsonb)
     into v_restored_ids
@@ -2338,21 +2387,29 @@ begin
       and val->>'week' = v_order_rec->>'week'
       and val->>'disposition' = 'active';
 
-    select coalesce(array_agg(distinct a.val->>'id' order by a.val->>'id'), '{}')
-    into v_colliding
-    from jsonb_each(v_sim_tasks) a(k, val)
-    where a.val->>'courseId' = v_order_rec->>'courseId'
-      and a.val->>'week' = v_order_rec->>'week'
-      and a.val->>'disposition' = 'active'
-      and exists (
-        select 1 from jsonb_each(v_sim_tasks) b(k2, val2)
-        where b.val2->>'courseId' = v_order_rec->>'courseId'
-          and b.val2->>'week' = v_order_rec->>'week'
-          and b.val2->>'disposition' = 'active'
-          and b.val2->>'id' <> a.val->>'id'
-          and (b.val2->>'position')::bigint = (a.val->>'position')::bigint
-          and (not (a.val->>'done')::boolean or not (b.val2->>'done')::boolean)
-      );
+    v_colliding := '{}';
+    if exists (
+      select 1 from jsonb_array_elements(p_prop.request->'operations') op
+      where op->>'action' = 'reorder'
+        and op->>'courseId' = v_order_rec->>'courseId'
+        and op->>'week' = v_order_rec->>'week'
+    ) then
+      select coalesce(array_agg(distinct a.val->>'id' order by a.val->>'id'), '{}')
+      into v_colliding
+      from jsonb_each(v_sim_tasks) a(k, val)
+      where a.val->>'courseId' = v_order_rec->>'courseId'
+        and a.val->>'week' = v_order_rec->>'week'
+        and a.val->>'disposition' = 'active'
+        and exists (
+          select 1 from jsonb_each(v_sim_tasks) b(k2, val2)
+          where b.val2->>'courseId' = v_order_rec->>'courseId'
+            and b.val2->>'week' = v_order_rec->>'week'
+            and b.val2->>'disposition' = 'active'
+            and b.val2->>'id' <> a.val->>'id'
+            and (b.val2->>'position')::bigint = (a.val->>'position')::bigint
+            and (not (a.val->>'done')::boolean or not (b.val2->>'done')::boolean)
+        );
+    end if;
 
     if v_restored_ids is distinct from (v_order_rec->'beforeIds') or cardinality(v_colliding) > 0 then
       v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
@@ -2459,6 +2516,7 @@ begin
   end if;
 
   v_read_set := desk_private.dot_crop_read_set(v_snap.manifest, v_request);
+  v_snap_week := (v_snap.manifest->>'currentWeek')::date;
   v_conflicts := desk_private.dot_check_read_set(v_uid, v_request->>'termId', v_read_set);
 
   if jsonb_array_length(v_conflicts) > 0 then
@@ -2472,7 +2530,8 @@ begin
         'observedAt', v_snap.observed_at,
         'expiresAt', v_snap.expires_at,
         'snapshotWeek', v_snap_week,
-        'serverWeek', v_wk.week
+        'serverWeek', v_wk.week,
+        'crossWeek', v_wk.week > v_snap_week
       )
     );
   end if;
@@ -2803,6 +2862,26 @@ begin
         and other.payload->'week' = e.payload->'week'
         and other.payload->'position' = e.payload->'position'
       where coalesce(e.payload->>'disposition','active') = 'active'
+        and (
+          ef->'before' = 'null'::jsonb
+          or (ef->'before'->'week') is distinct from (ef->'after'->'week')
+          or (ef->'before'->'position') is distinct from (ef->'after'->'position')
+        )
+        and (not (e.payload->>'done')::boolean or not (other.payload->>'done')::boolean)
+    ) or exists (
+      select 1 from jsonb_array_elements(v_prop.request->'operations') op
+      join public.desk_entities e on e.user_id = v_uid and e.kind = 'prepTasks' and not e.deleted
+        and coalesce(e.payload->>'disposition','active') = 'active'
+        and e.payload->>'termId' = v_prop.term_id
+        and e.payload->>'courseId' = op->>'courseId'
+        and e.payload->>'week' = op->>'week'
+      join public.desk_entities other on other.user_id = v_uid and other.kind = 'prepTasks' and other.id <> e.id
+        and not other.deleted and coalesce(other.payload->>'disposition','active') = 'active'
+        and other.payload->'termId' = e.payload->'termId'
+        and other.payload->'courseId' = e.payload->'courseId'
+        and other.payload->'week' = e.payload->'week'
+        and other.payload->'position' = e.payload->'position'
+      where op->>'action' = 'reorder'
         and (not (e.payload->>'done')::boolean or not (other.payload->>'done')::boolean)
     ) then
       raise exception 'Prep sort positions collide' using errcode = '22023';
@@ -2843,7 +2922,14 @@ begin
 
     -- Also track merge target versions in postVersions so undo verifies target was untouched.
     for v_tid in
-      select distinct op->>'targetTaskId'
+      select distinct coalesce((
+        select e.id from public.desk_entities e
+        where e.user_id = v_uid and e.kind = 'prepTasks' and not e.deleted
+          and (e.id = op->>'targetTaskId'
+            or ((op->>'targetTaskId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+              and lower(e.id) = lower(op->>'targetTaskId')))
+        order by (e.id = op->>'targetTaskId') desc, e.id limit 1
+      ), op->>'targetTaskId')
       from jsonb_array_elements(v_prop.request->'operations') op
       where op->>'action' = 'merge'
     loop

@@ -396,6 +396,7 @@ export function parseStrictProposalJson(raw: string):
 }
 
 const envelopeFields = ['schemaVersion', 'proposalId', 'termId', 'targetWeek', 'summary', 'snapshotId', 'operations'] as const;
+const normalizeTaskId = (id: string) => (uuidPattern.test(id) ? id.toLowerCase() : id);
 
 export function validateProposalEnvelope(raw: string):
   | { ok: true; proposal: CanonicalProposal; byteLength: number }
@@ -483,7 +484,7 @@ export function validateProposalEnvelope(raw: string):
               operations.push({
                 action: 'reschedule',
                 reason: entry.reason,
-                taskId: entry.taskId,
+                taskId: normalizeTaskId(entry.taskId),
                 targetWeek: entry.targetWeek,
               });
             }
@@ -582,7 +583,7 @@ export function validateProposalEnvelope(raw: string):
               operations.push({
                 action: 'edit',
                 reason: entry.reason,
-                taskId: entry.taskId as string,
+                taskId: normalizeTaskId(entry.taskId as string),
                 fields: cleanFields,
               });
             }
@@ -600,7 +601,9 @@ export function validateProposalEnvelope(raw: string):
               push(`${base}.targetTaskId`, 'targetTaskId 格式无效。');
               itemOk = false;
             }
-            if (typeof entry.taskId === 'string' && entry.taskId === entry.targetTaskId) {
+            const normalizedTaskId = typeof entry.taskId === 'string' ? normalizeTaskId(entry.taskId) : null;
+            const normalizedTargetId = typeof entry.targetTaskId === 'string' ? normalizeTaskId(entry.targetTaskId) : null;
+            if (normalizedTaskId !== null && normalizedTaskId === normalizedTargetId) {
               push(`${base}.targetTaskId`, 'merge 的来源任务与目标任务不能相同。');
               itemOk = false;
             }
@@ -608,8 +611,8 @@ export function validateProposalEnvelope(raw: string):
               operations.push({
                 action: 'merge',
                 reason: entry.reason,
-                taskId: entry.taskId as string,
-                targetTaskId: entry.targetTaskId as string,
+                taskId: normalizedTaskId as string,
+                targetTaskId: normalizedTargetId as string,
               });
             }
             break;
@@ -625,7 +628,7 @@ export function validateProposalEnvelope(raw: string):
               operations.push({
                 action: 'archive',
                 reason: entry.reason,
-                taskId: entry.taskId as string,
+                taskId: normalizeTaskId(entry.taskId as string),
               });
             }
             break;
@@ -649,7 +652,7 @@ export function validateProposalEnvelope(raw: string):
               } else {
                 const seenIds = new Set<string>();
                 entry.taskIds.forEach((rawId, idIdx) => {
-                  const normalizedId = typeof rawId === 'string' && uuidPattern.test(rawId) ? rawId.toLowerCase() : rawId;
+                  const normalizedId = typeof rawId === 'string' ? normalizeTaskId(rawId) : rawId;
                   if (typeof normalizedId !== 'string' || !idPattern.test(normalizedId)) {
                     push(`${base}.taskIds[${idIdx}]`, 'taskIds 包含无效的任务标识。');
                     itemOk = false;
@@ -951,6 +954,15 @@ export function simulateDotProposal(
     }
   };
 
+  const resolveTaskId = (id: string) => {
+    if (allTasks.has(id) || !uuidPattern.test(id)) return id;
+    const lower = id.toLowerCase();
+    for (const key of allTasks.keys()) {
+      if (key.toLowerCase() === lower) return key;
+    }
+    return id;
+  };
+
   proposal.operations.forEach((op, idx) => {
     const base = `$.operations[${idx}]`;
     switch (op.action) {
@@ -1004,21 +1016,22 @@ export function simulateDotProposal(
         break;
       }
       case 'reschedule': {
-        if (substantiveMeta.has(op.taskId)) {
-          push(`${base}.taskId`, `同一提案不能对任务 "${op.taskId}" 执行多次实质变更。`);
+        const taskId = resolveTaskId(op.taskId);
+        if (substantiveMeta.has(taskId)) {
+          push(`${base}.taskId`, `同一提案不能对任务 "${taskId}" 执行多次实质变更。`);
           return;
         }
-        if (reorderedTaskIds.has(op.taskId)) {
-          push(`${base}.taskId`, `任务 "${op.taskId}" 已在前序 reorder 中重排，不能在其后再改期移出。`);
+        if (reorderedTaskIds.has(taskId)) {
+          push(`${base}.taskId`, `任务 "${taskId}" 已在前序 reorder 中重排，不能在其后再改期移出。`);
           return;
         }
-        const current = allTasks.get(op.taskId);
+        const current = allTasks.get(taskId);
         if (!current || current.termId !== proposal.termId) {
-          push(`${base}.taskId`, `当前学期中不存在任务 "${op.taskId}"。`);
+          push(`${base}.taskId`, `当前学期中不存在任务 "${taskId}"。`);
           return;
         }
         if (!prepTaskIsActionable(current)) {
-          push(`${base}.taskId`, `任务 "${op.taskId}" 已完成或处于终态，不能改期。`);
+          push(`${base}.taskId`, `任务 "${taskId}" 已完成或处于终态，不能改期。`);
           return;
         }
         if (op.targetWeek === current.week) {
@@ -1055,17 +1068,18 @@ export function simulateDotProposal(
         break;
       }
       case 'edit': {
-        if (substantiveMeta.has(op.taskId)) {
-          push(`${base}.taskId`, `同一提案不能对任务 "${op.taskId}" 执行多次实质变更。`);
+        const taskId = resolveTaskId(op.taskId);
+        if (substantiveMeta.has(taskId)) {
+          push(`${base}.taskId`, `同一提案不能对任务 "${taskId}" 执行多次实质变更。`);
           return;
         }
-        const current = allTasks.get(op.taskId);
+        const current = allTasks.get(taskId);
         if (!current || current.termId !== proposal.termId) {
-          push(`${base}.taskId`, `当前学期中不存在任务 "${op.taskId}"。`);
+          push(`${base}.taskId`, `当前学期中不存在任务 "${taskId}"。`);
           return;
         }
         if (!prepTaskIsActionable(current)) {
-          push(`${base}.taskId`, `任务 "${op.taskId}" 已完成或处于终态，Dot 提案禁止修改已完成或终态任务。`);
+          push(`${base}.taskId`, `任务 "${taskId}" 已完成或处于终态，Dot 提案禁止修改已完成或终态任务。`);
           return;
         }
         const beforeSnap = structuredClone(current);
@@ -1106,22 +1120,24 @@ export function simulateDotProposal(
         break;
       }
       case 'merge': {
-        if (substantiveMeta.has(op.taskId)) {
-          push(`${base}.taskId`, `同一提案不能对任务 "${op.taskId}" 执行多次实质变更。`);
+        const taskId = resolveTaskId(op.taskId);
+        const targetTaskId = resolveTaskId(op.targetTaskId);
+        if (substantiveMeta.has(taskId)) {
+          push(`${base}.taskId`, `同一提案不能对任务 "${taskId}" 执行多次实质变更。`);
           return;
         }
-        if (reorderedTaskIds.has(op.taskId)) {
-          push(`${base}.taskId`, `任务 "${op.taskId}" 已在前序 reorder 中重排，不能在其后再合并终态化。`);
+        if (reorderedTaskIds.has(taskId)) {
+          push(`${base}.taskId`, `任务 "${taskId}" 已在前序 reorder 中重排，不能在其后再合并终态化。`);
           return;
         }
-        const source = allTasks.get(op.taskId);
-        const target = allTasks.get(op.targetTaskId);
+        const source = allTasks.get(taskId);
+        const target = allTasks.get(targetTaskId);
         if (!source || source.termId !== proposal.termId) {
-          push(`${base}.taskId`, `当前学期中不存在合并来源任务 "${op.taskId}"。`);
+          push(`${base}.taskId`, `当前学期中不存在合并来源任务 "${taskId}"。`);
           return;
         }
         if (!target || target.termId !== proposal.termId) {
-          push(`${base}.targetTaskId`, `当前学期中不存在合并目标任务 "${op.targetTaskId}"。`);
+          push(`${base}.targetTaskId`, `当前学期中不存在合并目标任务 "${targetTaskId}"。`);
           return;
         }
         if (source.courseId !== target.courseId) {
@@ -1169,17 +1185,18 @@ export function simulateDotProposal(
         break;
       }
       case 'archive': {
-        if (substantiveMeta.has(op.taskId)) {
-          push(`${base}.taskId`, `同一提案不能对任务 "${op.taskId}" 执行多次实质变更。`);
+        const taskId = resolveTaskId(op.taskId);
+        if (substantiveMeta.has(taskId)) {
+          push(`${base}.taskId`, `同一提案不能对任务 "${taskId}" 执行多次实质变更。`);
           return;
         }
-        if (reorderedTaskIds.has(op.taskId)) {
-          push(`${base}.taskId`, `任务 "${op.taskId}" 已在前序 reorder 中重排，不能在其后再归档终态化。`);
+        if (reorderedTaskIds.has(taskId)) {
+          push(`${base}.taskId`, `任务 "${taskId}" 已在前序 reorder 中重排，不能在其后再归档终态化。`);
           return;
         }
-        const current = allTasks.get(op.taskId);
+        const current = allTasks.get(taskId);
         if (!current || current.termId !== proposal.termId) {
-          push(`${base}.taskId`, `当前学期中不存在任务 "${op.taskId}"。`);
+          push(`${base}.taskId`, `当前学期中不存在任务 "${taskId}"。`);
           return;
         }
         if (!prepTaskIsActionable(current)) {
@@ -1230,11 +1247,12 @@ export function simulateDotProposal(
         const movable = active
           .filter(t => !t.done)
           .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+        const resolvedTaskIds = op.taskIds.map(resolveTaskId);
         const movableIds = movable.map(t => t.id);
         const movableSet = new Set(movableIds);
-        const reqSet = new Set(op.taskIds);
+        const reqSet = new Set(resolvedTaskIds);
         const missing = movableIds.filter(id => !reqSet.has(id));
-        const extra = op.taskIds.filter(id => !movableSet.has(id));
+        const extra = resolvedTaskIds.filter(id => !movableSet.has(id));
         if (missing.length || extra.length) {
           const parts: string[] = [];
           if (missing.length) parts.push(`缺少可排任务：${missing.join(', ')}`);
@@ -1255,14 +1273,14 @@ export function simulateDotProposal(
           );
           return;
         }
-        if (op.taskIds.every((id, posIdx) => id === movableIds[posIdx])) {
+        if (resolvedTaskIds.every((id, posIdx) => id === movableIds[posIdx])) {
           push(`${base}.taskIds`, `排序组（${op.courseId} · ${op.week}）顺序未发生变化。`);
           return;
         }
         const beforeList = movable.map(t => structuredClone(t));
         const slots = movable.map(t => t.position).sort((a, b) => a - b);
         const afterList: CanonicalPrepTask[] = [];
-        op.taskIds.forEach((id, slotIdx) => {
+        resolvedTaskIds.forEach((id, slotIdx) => {
           const item = allTasks.get(id)!;
           item.position = slots[slotIdx];
           reorderReasonByTask.set(id, op.reason);
@@ -1283,7 +1301,7 @@ export function simulateDotProposal(
           toWeek: op.week,
           classification: null,
           effectiveWeek: op.week,
-          taskIds: [...op.taskIds],
+          taskIds: [...resolvedTaskIds],
           targetTaskId: null,
           before: beforeList,
           after: afterList,
@@ -1377,7 +1395,7 @@ export function simulateDotProposal(
       risks.push(`周次 ${weekSummary.week} 预计待执行负荷超出校内剩余预算 ${weekSummary.excessMinutes} 分钟。`);
     }
     for (const courseSummary of weekSummary.courses) {
-      if (courseSummary.status === 'over_budget') {
+      if (courseSummary.status === 'over_budget' && affectedCourseSet.has(courseSummary.courseId)) {
         risks.push(`周次 ${weekSummary.week} 课程 ${courseSummary.courseId} 预计负荷超出学科剩余分配 ${courseSummary.excessMinutes} 分钟。`);
       }
     }

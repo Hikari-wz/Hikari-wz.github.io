@@ -31,6 +31,27 @@ export const snapshotText = (text: string) => text.replace(
   '[链接或凭据已省略]',
 );
 
+// Mirror desk_private.dot_redact(jsonb) key preservation rules so client and server diff comparisons match.
+const dotRedactSkipKeys = new Set([
+  'id', 'subjectId', 'courseId', 'termId', 'sessionId', 'examId', 'currentTerm', 'otherId',
+  'school', 'archived', 'mergedInto',
+]);
+
+export function redactDotValue<T>(value: T): T {
+  if (typeof value === 'string') return snapshotText(value) as T;
+  if (Array.isArray(value)) return value.map(item => redactDotValue(item)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'fingerprint') out[k] = '';
+      else if (dotRedactSkipKeys.has(k)) out[k] = v;
+      else out[k] = redactDotValue(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export function dotSnapshot(read: VerifiedRead, selectedTerm: string | null, selectedWeek: string | null,
   fallbackAt = Date.now()) {
   const observation = read.state === 'verified' ? read.observation as Observation : null;

@@ -1,6 +1,6 @@
 import type { CloudRepository } from '../desk/repository.ts';
 import { equal, materialize } from '../desk/entities.ts';
-import type { Binding, Observation } from './snapshot.ts';
+import { redactDotValue, type Binding, type Observation } from './snapshot.ts';
 import type { DotCommand } from './commands.ts';
 import { DOT_PROPOSAL_MAX_BYTES, simulateDotProposal, validateProposalEnvelope, type ProposalPreview } from './proposal.ts';
 
@@ -227,7 +227,7 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
       });
       if (!simulation.ok) throw new Error(simulation.issues.map(i => i.path + ' · ' + i.message).join('\n'));
       const effectsById = (effects: typeof simulation.effects) =>
-        Object.fromEntries(effects.tasks.map(task => [task.id,task]));
+        Object.fromEntries(redactDotValue(effects).tasks.map(task => [task.id,task]));
       if (!equal(effectsById(simulation.effects),effectsById(result.effects))) throw new Error('原快照模拟与云端业务差异不一致，请重新规划。');
     }
     preview.append(showPreview(result.preview));
