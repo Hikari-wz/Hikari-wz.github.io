@@ -142,6 +142,31 @@ try {
   assert.equal(manifest.rows.find(row => row.id === third.id).version, observedVersion);
   console.log('Dot read waited on a concurrent Prep write and bound the version shown in its business snapshot.');
 
+  await begin(a);
+  await a.query(`select public.desk_dot_read(null,null,true)->>'snapshotId' from generate_series(1,48)`);
+  await a.query('commit');
+  await begin(a);
+  await begin(b);
+  const { id: lastBinding } = (await a.query(
+    "select public.desk_dot_read(null,null,true)->>'snapshotId' as id")).rows[0];
+  assert.ok(lastBinding);
+  const extraBinding = assert.rejects(b.query('select public.desk_dot_read(null,null,true)'),
+    { code: 'P0001', detail: 'DOT_SNAPSHOT_LIMIT' });
+  await waitForB();
+  await a.query('commit');
+  await extraBinding;
+  await b.query('rollback');
+  const { count, original, last } = (await observer.query(`
+    select count(*)::int as count, bool_or(id=$2) as original, bool_or(id=$3) as last
+    from desk_private.dot_snapshots where user_id=$1
+  `, [userA, consistent.snapshotId, lastBinding])).rows[0];
+  assert.deepEqual({ count, original, last }, { count: 50, original: true, last: true });
+  console.log('Dot binding race at 49/50: one physical connection created the last binding and the other was refused.');
+
+  const { redacted } = (await observer.query('select desk_private.dot_redact(to_jsonb($1::text)) as redacted',
+    ["保留'HTTPS://example.test/signed?token=synthetic'与普通 don't 文本"])).rows[0];
+  assert.equal(redacted, "保留'[链接或凭据已省略]'与普通 don't 文本");
+
   const academicUser = randomUUID();
   const academicTimer = rollingAcademicFixture();
   await observer.query('insert into auth.users values($1)', [academicUser]);

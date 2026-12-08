@@ -58,6 +58,16 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     assert.equal(await first.locator('[data-dot-json]').evaluate(area => area.selectionEnd), (await first.locator('[data-dot-json]').inputValue()).length);
     await first.evaluate(() => sessionStorage.removeItem('synthetic-copy'));
 
+    await first.route('**/rest/v1/rpc/desk_dot_read', route => route.fulfill({ status: 400,
+      json: { code: 'P0001', details: 'DOT_SNAPSHOT_LIMIT', message: 'synthetic limit' } }));
+    first.once('dialog', dialog => dialog.accept());
+    await button(first,'bind').click();
+    await status(first).filter({ hasText: '50 条有效规划基线上限' }).waitFor();
+    assert.match(await first.locator('[data-dot-binding]').innerText(), new RegExp(original.revision.snapshotId));
+    assert.deepEqual(await json(first), original);
+    assert.ok(await button(first,'refresh').isEnabled());
+    await first.unroute('**/rest/v1/rpc/desk_dot_read');
+
     await button(first,'refresh').click();
     await ready(first);
     assert.equal((await json(first)).revision.snapshotId,null);
@@ -90,6 +100,8 @@ export async function testDotBrowser({ browser, devices, base, login }) {
       json:{code:'PGRST202',message:'synthetic old database'}}));
     await button(first,'retry').click();
     await status(first).filter({hasText:'尚未支持 Dot 快照'}).waitFor();
+    assert.equal((await json(first)).sync.confirmedAt,null);
+    assert.equal((await json(first)).revision.snapshotId,null);
     assert.ok(await button(first,'bind').isDisabled());
     await first.unroute('**/rest/v1/rpc/desk_dot_read');
     await button(first,'retry').click();

@@ -6,7 +6,71 @@ import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
 import { diff, materialize } from '../src/features/desk/entities.ts';
 import { calculateBudget } from '../src/features/study/planning.ts';
 import { shiftDay } from '../src/features/study/time.ts';
-import { dotSnapshot, dotJson } from '../src/features/dot/snapshot.ts';
+import { dotSnapshot, dotJson, snapshotText } from '../src/features/dot/snapshot.ts';
+
+test('Dot SQL and browser redact the same free-text spans and preserve surrounding prose', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const hidden = '[链接或凭据已省略]';
+    const samples = [
+      ['请查看https://example.test/signed?token=synthetic，继续复习。', `请查看${hidden}，继续复习。`],
+      ["引用'https://example.test/signed?token=synthetic'后复习", `引用'${hidden}'后复习`],
+      ['按“www.example.test/private”复习', `按“${hidden}”复习`],
+      ['复习HTTPS://example.test/path\u3000保留正文', `复习${hidden}\u3000保留正文`],
+      ['凭据Bearer\u00a0synthetic.token==，继续', `凭据${hidden}，继续`],
+      ['示例eyJsynthetic.demo.signature；ghp_synthetic', `示例${hidden}；${hidden}`],
+      ["保留普通文本、don't 和 task_sk-example", "保留普通文本、don't 和 task_sk-example"],
+      ['x'.repeat(10_000), 'x'.repeat(10_000)],
+    ];
+    const input = samples.map(([plain]) => plain);
+    const expected = samples.map(([, redacted]) => redacted);
+    const { redacted } = (await fixture.db.query('select desk_private.dot_redact($1::jsonb) as redacted',
+      [JSON.stringify(input)])).rows[0];
+    assert.deepEqual(redacted, expected);
+    assert.deepEqual(input.map(snapshotText), expected);
+    assert.deepEqual(redacted.map(snapshotText), expected);
+  } finally { await fixture.db.close(); }
+});
+
+test('Dot refuses the 51st active binding and replaces only expired capacity', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { data } = academic();
+    for (const user of [userA, userB]) {
+      await fixture.commit(user, randomUUID(), diff([], data));
+      await fixture.db.query('select desk_private.enable_rolling_prep($1)', [user]);
+    }
+    const read = async (user, bind) => (await fixture.as(user,
+      'select public.desk_dot_read(null,null,$1) as result', [bind])).rows[0].result;
+    const binding = async (user, id) => (await fixture.as(user,
+      'select public.desk_dot_binding($1) as result', [id])).rows[0].result;
+    const stored = async () => (await fixture.db.query(
+      'select id,expires_at,manifest from desk_private.dot_snapshots where user_id=$1 order by id', [userA])).rows;
+    const original = await read(userA, true);
+    const { rows } = await fixture.as(userA, `
+      select public.desk_dot_read(null,null,true)->>'snapshotId' as id from generate_series(1,49)
+    `);
+    const full = await stored();
+    assert.equal(full.length, 50);
+    await assert.rejects(read(userA, true), { code: 'P0001', detail: 'DOT_SNAPSHOT_LIMIT' });
+    assert.deepEqual(await stored(), full);
+    assert.equal((await read(userA, false)).snapshotId, null);
+    assert.equal((await binding(userA, original.snapshotId)).snapshotId, original.snapshotId);
+    assert.equal(await binding(userB, original.snapshotId), null);
+    assert.ok((await read(userB, true)).snapshotId);
+
+    const expired = rows[0].id;
+    await fixture.db.query("update desk_private.dot_snapshots set expires_at=clock_timestamp()-interval '1 second' where id=$1",
+      [expired]);
+    const replacement = await read(userA, true);
+    const after = await stored();
+    assert.equal(after.length, 50);
+    assert.notEqual(replacement.snapshotId, expired);
+    assert.ok(after.some(item => item.id === replacement.snapshotId));
+    assert.deepEqual(after.filter(item => item.id !== replacement.snapshotId), full.filter(item => item.id !== expired));
+    assert.equal(await binding(userA, expired), null);
+  } finally { await fixture.db.close(); }
+});
 
 test('Dot v2 uses one server observation, freezes a term-scoped manifest, and isolates accounts and pages', async () => {
   const fixture = await deskDatabase();

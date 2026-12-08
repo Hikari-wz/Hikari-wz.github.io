@@ -92,6 +92,8 @@ export type VerifiedRead = { state: 'verified'; observation: unknown; pendingCou
   { state: 'offline' | 'failed' | 'pending' | 'conflict' | 'unavailable' | 'oversize';
     projection: DeskData | null; pendingCount: number; history?: { termId: string; upper: number } };
 
+export class DotBindingLimitError extends Error {}
+
 async function commandStatus(user: string, queue: CommandQueue): Promise<PrepStatus> {
   const { data, error, status } = await client().rpc('desk_prep_status');
   if (error && !(status === 404 || error.code === 'PGRST202')) throw error;
@@ -327,6 +329,9 @@ export async function openCloudRepository(): Promise<CloudRepository> {
       if (cache.pending.length || queue.pending.length) return fallback(navigator.onLine ? 'pending' : 'offline');
       const { data, error, status } = await client().rpc('desk_dot_read', { term_id: termId, target_week: targetWeek, bind });
       await check();
+      if (bind && error?.code === 'P0001' && error.details === 'DOT_SNAPSHOT_LIMIT') {
+        throw new DotBindingLimitError();
+      }
       if (status === 404 || error?.code === 'PGRST202' || data?.protocol === 1) return fallback('unavailable');
       if (error || data?.protocol !== 2) return fallback(navigator.onLine ? 'failed' : 'offline');
       if (data.tooLarge) return { state: 'oversize', projection: null, pendingCount: 0,
