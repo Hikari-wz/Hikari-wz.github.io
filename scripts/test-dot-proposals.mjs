@@ -217,6 +217,59 @@ test('simulator executes all six operations sequentially, tracks load feasibilit
     assert.equal(env.ok, true);
     assert.equal(simulateDotProposal(env.proposal, data, context).ok, false);
   }
+
+  // P3-1: uppercase UUID create + merge.targetTaskId + reorder normalize consistently; mixed-case self-merge rejected;
+  // legacy existing uppercase-UUID task and non-UUID mixed-case IDs stay compatible.
+  const upperCreatedId = randomUUID().toUpperCase();
+  const lowerCreatedId = upperCreatedId.toLowerCase();
+  const mixedSelfMerge = validateProposalEnvelope(JSON.stringify(baseEnvelope([
+    { action: 'merge', taskId: upperCreatedId, targetTaskId: lowerCreatedId, reason: '大小写同ID自合并' },
+  ], { termId: term.id, targetWeek, snapshotId })));
+  assert.equal(mixedSelfMerge.ok, false);
+
+  const upperMergeEnv = validateProposalEnvelope(JSON.stringify(baseEnvelope([
+    { action: 'create', taskId: upperCreatedId, courseId: 'school-1', week: targetWeek, title: '大写UUID新建', estimateMinutes: 30, reason: '新建合并目标' },
+    { action: 'merge', taskId: 'dup-source', targetTaskId: upperCreatedId, reason: '合并到大写UUID新建项' },
+    { action: 'reorder', courseId: 'school-1', week: targetWeek, taskIds: [upperCreatedId, 'dup-target'], reason: '大写UUID重排' },
+  ], { termId: term.id, targetWeek, snapshotId })));
+  assert.equal(upperMergeEnv.ok, true);
+  assert.equal(upperMergeEnv.proposal.operations[0].taskId, lowerCreatedId);
+  assert.equal(upperMergeEnv.proposal.operations[1].targetTaskId, lowerCreatedId);
+  assert.equal(upperMergeEnv.proposal.operations[2].taskIds[0], lowerCreatedId);
+  const upperMergeSim = simulateDotProposal(upperMergeEnv.proposal, data, context);
+  assert.equal(upperMergeSim.ok, true);
+  assert.equal(upperMergeSim.effects.tasks.find(t => t.id === 'dup-source').after.mergedInto, lowerCreatedId);
+
+  const legacyData = structuredClone(data);
+  const legacyUpperUuid = 'DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD';
+  legacyData.prepTasks.push(
+    { id: legacyUpperUuid, courseId: 'school-2', termId: term.id, week: targetWeek, title: '既有大写UUID任务', notes: '', done: false, position: 1, estimateMinutes: 20 },
+    { id: 'Task-Mixed-Case', courseId: 'school-2', termId: term.id, week: targetWeek, title: '非UUID混合大小写任务', notes: '', done: false, position: 2, estimateMinutes: 20 },
+  );
+  const legacyEnv = validateProposalEnvelope(JSON.stringify(baseEnvelope([
+    { action: 'edit', taskId: legacyUpperUuid, fields: { title: '既有大写UUID编辑后' }, reason: '兼容既有大写UUID' },
+    { action: 'edit', taskId: 'Task-Mixed-Case', fields: { title: '非UUID大小写保留' }, reason: '保留非UUID大小写' },
+    { action: 'reorder', courseId: 'school-2', week: targetWeek, taskIds: ['Task-Mixed-Case', legacyUpperUuid, 'untouched-task'], reason: '混合重排' },
+  ], { termId: term.id, targetWeek, snapshotId })));
+  assert.equal(legacyEnv.ok, true);
+  assert.equal(legacyEnv.proposal.operations[1].taskId, 'Task-Mixed-Case');
+  const legacySim = simulateDotProposal(legacyEnv.proposal, legacyData, context);
+  assert.equal(legacySim.ok, true);
+  assert.ok(legacySim.effects.tasks.some(t => t.id === legacyUpperUuid && t.after.title === '既有大写UUID编辑后'));
+  assert.ok(legacySim.effects.tasks.some(t => t.id === 'Task-Mixed-Case' && t.after.title === '非UUID大小写保留'));
+
+  // P3-2: unaffected over-budget course does not emit a course risk in TS (matching SQL v_c = any(v_courses)).
+  const riskData = structuredClone(data);
+  riskData.prepTasks.find(t => t.id === 'untouched-task').estimateMinutes = 2000; // school-2 over budget in targetWeek
+  const school0OnlyEnv = validateProposalEnvelope(JSON.stringify(baseEnvelope([
+    { action: 'edit', taskId: 'next-edit', fields: { title: '仅改 school-0' }, reason: '不影响 school-2' },
+  ], { termId: term.id, targetWeek, snapshotId })));
+  assert.equal(school0OnlyEnv.ok, true);
+  const riskSim = simulateDotProposal(school0OnlyEnv.proposal, riskData, context);
+  assert.equal(riskSim.ok, true);
+  const targetLoad = riskSim.preview.load.find(w => w.week === targetWeek);
+  assert.equal(targetLoad.courses.find(c => c.courseId === 'school-2').status, 'over_budget');
+  assert.equal(riskSim.preview.risks.some(r => r.includes('课程 school-2')), false);
 });
 
 import { readFile } from 'node:fs/promises';
@@ -867,6 +920,206 @@ test('Sunday 21:00 -> Monday 08:00 cross-week approval, 3/5 early rollover histo
       fixture.as(userB, 'select public.desk_dot_preview($1) as r', [legacyProposal]),
       { code: '22023', detail: 'DOT_SNAPSHOT_SCOPE' },
     );
+  } finally {
+    await fixture.db.close();
+  }
+});
+
+test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3 historical duplicate position apply/undo, PG-4b UUID normalization, P1-2 redaction vs raw DB, and P3-2 risks parity', async () => {
+  const fixture = await deskDatabase();
+  try {
+    const { sundayAt, mondayMorning, currentWeek, targetWeek } = computeFutureFixtureWeeks();
+    const { data, term } = academic();
+    const legacyUpperUuid = 'DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD';
+    term.from = shiftDay(currentWeek, -35);
+    term.through = shiftDay(currentWeek, 63);
+    data.settings.timezone = 'Asia/Shanghai';
+    data.plans = [currentWeek, targetWeek].map(wk => {
+      const p = plan(data, 600);
+      p.week = wk;
+      p.budget = calculateBudget(wk, p.minutes, p.beforeExam, data.exams, data.settings);
+      return p;
+    });
+    data.prepTasks = [
+      // Historical duplicate position group: c1-done@1, c1-collide@1, c1-other@2 (Phase 1 legacy data)
+      { id: 'c1-done', courseId: 'school-1', termId: term.id, week: targetWeek, title: '已完成历史任务', notes: '', done: true, position: 1 },
+      { id: 'c1-collide', courseId: 'school-1', termId: term.id, week: targetWeek, title: '历史同位未完成任务', notes: '', done: false, position: 1 },
+      { id: 'c1-other', courseId: 'school-1', termId: term.id, week: targetWeek, title: '同组无冲突兄弟任务', notes: '', done: false, position: 2 },
+      // Tasks for PG-4b, P1-2, P3-2
+      { id: 'merge-src', courseId: 'school-0', termId: term.id, week: targetWeek, title: '待合并来源', notes: '', done: false, position: 0 },
+      { id: legacyUpperUuid, courseId: 'school-0', termId: term.id, week: targetWeek, title: '既有大写UUID任务', notes: '', done: false, position: 1 },
+      { id: 'Task-Mixed-Case', courseId: 'school-0', termId: term.id, week: targetWeek, title: '非UUID混合大小写', notes: '', done: false, position: 2 },
+      // Unaffected course over-budget task for P3-2
+      { id: 's2-heavy', courseId: 'school-2', termId: term.id, week: targetWeek, title: '未受影响超预算课程任务', notes: '', done: false, position: 0 },
+    ];
+
+    await fixture.commit(userA, randomUUID(), diff([], data));
+    await fixture.db.query('select desk_private.enable_rolling_prep($1)', [userA]);
+    await fixture.db.query('select desk_private.set_dot_proposal_writes($1,true)', [userA]);
+
+    // Populate estimateMinutes via v2 commit after Rolling Prep activation (leaving school-2 over budget for P3-2).
+    const estMap = {
+      'c1-collide': 40, 'c1-other': 40,
+      'merge-src': 30, [legacyUpperUuid]: 30, 'Task-Mixed-Case': 30,
+      's2-heavy': 2000,
+    };
+    const estRows = await fixture.snapshot(userA);
+    const estData = materialize(estRows);
+    for (const t of estData.prepTasks) {
+      if (estMap[t.id]) t.estimateMinutes = estMap[t.id];
+    }
+    const estChanges = diff(estRows, estData);
+    await fixture.as(userA, 'select public.desk_commit_v2($1,$2,$3)', [
+      randomUUID(), JSON.stringify(estChanges),
+      JSON.stringify({ type: 'manual', actions: estChanges.map(c => ({ id: c.id, expected: c.expected, action: 'edit' })) }),
+    ]);
+
+    // Set server time to Sunday 21:00+08:00 (currentWeek).
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1', [userA, new Date(sundayAt).toISOString()]);
+
+    const readDot = async (bind = true) =>
+      (await fixture.as(userA, 'select public.desk_dot_read($1,$2,$3) as r', [term.id, targetWeek, bind])).rows[0].r;
+    const previewRpc = async raw =>
+      (await fixture.as(userA, 'select public.desk_dot_preview($1) as r', [raw])).rows[0].r;
+    const cmdRpc = async (opId, cmd) =>
+      (await fixture.as(userA, 'select public.desk_dot_command($1,$2) as r', [opId, JSON.stringify(cmd)])).rows[0].r;
+    const detailRpc = async pid =>
+      (await fixture.as(userA, 'select public.desk_dot_proposal($1) as r', [pid])).rows[0].r;
+    const undoPreviewRpc = async pid =>
+      (await fixture.as(userA, 'select public.desk_dot_undo_preview($1) as r', [pid])).rows[0].r;
+
+    const sundayObs = await readDot(true);
+
+    // PG-1 (same-week): snapshotWeek and crossWeek = false
+    const sameWeekRaw = JSON.stringify(baseEnvelope([
+      { action: 'edit', taskId: 'c1-collide', fields: { title: '同周预览' }, reason: 'PG-1同周检查' },
+    ], { termId: term.id, targetWeek, snapshotId: sundayObs.snapshotId }));
+    const sameWeekPreview = await previewRpc(sameWeekRaw);
+    assert.equal(sameWeekPreview.ok, true);
+    assert.equal(sameWeekPreview.snapshot.snapshotWeek, currentWeek);
+    assert.equal(sameWeekPreview.snapshot.serverWeek, currentWeek);
+    assert.equal(sameWeekPreview.snapshot.crossWeek, false);
+
+    // Advance server time to Monday 08:00+08:00 (serverWeek = targetWeek).
+    await fixture.db.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1', [userA, new Date(mondayMorning).toISOString()]);
+
+    // PG-1 (cross-week): snapshotWeek = 2026-12-28, serverWeek = 2027-01-04, crossWeek = true
+    const crossWeekPreview = await previewRpc(sameWeekRaw);
+    assert.equal(crossWeekPreview.ok, true);
+    assert.equal(crossWeekPreview.snapshot.snapshotWeek, currentWeek);
+    assert.equal(crossWeekPreview.snapshot.serverWeek, targetWeek);
+    assert.equal(crossWeekPreview.snapshot.crossWeek, true);
+
+    // PG-2: edit colliding task (c1-collide) in historical duplicate-position group passes preview/save/detail/apply/undo!
+    const pg2Pid = randomUUID();
+    const pg2Raw = JSON.stringify(baseEnvelope([
+      { action: 'edit', taskId: 'c1-collide', fields: { title: '碰撞项编辑成功', notes: '仅编辑文本不改排序' }, reason: 'PG-2回归' },
+    ], { proposalId: pg2Pid, termId: term.id, targetWeek, snapshotId: sundayObs.snapshotId }));
+    const pg2Preview = await previewRpc(pg2Raw);
+    assert.equal(pg2Preview.ok, true);
+    const pg2Saved = await cmdRpc(randomUUID(), { type: 'save', proposalJson: pg2Raw, expectedEffects: pg2Preview.effects });
+    assert.equal(pg2Saved.status, 'pending');
+    const pg2Detail = await detailRpc(pg2Pid);
+    assert.equal(pg2Detail.stale, false);
+    const pg2Applied = await cmdRpc(randomUUID(), { type: 'apply', proposalId: pg2Pid, expectedVersion: 1 });
+    assert.equal(pg2Applied.status, 'applied');
+    assert.equal(materialize(await fixture.snapshot(userA)).prepTasks.find(t => t.id === 'c1-collide').title, '碰撞项编辑成功');
+    const pg2UndoPrev = await undoPreviewRpc(pg2Pid);
+    assert.equal(pg2UndoPrev.canUndo, true);
+    assert.deepEqual(pg2UndoPrev.conflicts, []);
+    const pg2Undone = await cmdRpc(randomUUID(), { type: 'undo', proposalId: pg2Pid, expectedVersion: 2, reason: 'PG-2安全撤销' });
+    assert.equal(pg2Undone.status, 'undone');
+    assert.equal(materialize(await fixture.snapshot(userA)).prepTasks.find(t => t.id === 'c1-collide').title, '历史同位未完成任务');
+
+    // PG-1 (conflict ok:false): stale snapshot still reports non-null snapshotWeek and crossWeek.
+    const staleConflictPreview = await previewRpc(pg2Raw);
+    assert.equal(staleConflictPreview.ok, false);
+    assert.equal(staleConflictPreview.snapshot.snapshotWeek, currentWeek);
+    assert.equal(staleConflictPreview.snapshot.serverWeek, targetWeek);
+    assert.equal(staleConflictPreview.snapshot.crossWeek, true);
+
+    // Reorder on the colliding group must STILL be rejected (sort collision protection intact!).
+    const mondayObs = await readDot(true);
+    const badReorderRaw = JSON.stringify(baseEnvelope([
+      { action: 'reorder', courseId: 'school-1', week: targetWeek, taskIds: ['c1-other', 'c1-collide'], reason: '尝试对碰撞组重排' },
+    ], { termId: term.id, targetWeek, snapshotId: mondayObs.snapshotId }));
+    await assert.rejects(previewRpc(badReorderRaw), { code: '22023', message: /c1-collide/ });
+
+    // PG-3: edit non-colliding sibling (c1-other) in colliding group passes apply AND undo_preview/undo!
+    const pg3Pid = randomUUID();
+    const pg3Raw = JSON.stringify(baseEnvelope([
+      { action: 'edit', taskId: 'c1-other', fields: { title: '兄弟项编辑成功' }, reason: 'PG-3回归' },
+    ], { proposalId: pg3Pid, termId: term.id, targetWeek, snapshotId: mondayObs.snapshotId }));
+    const pg3Preview = await previewRpc(pg3Raw);
+    assert.equal(pg3Preview.ok, true);
+    await cmdRpc(randomUUID(), { type: 'save', proposalJson: pg3Raw, expectedEffects: pg3Preview.effects });
+    const pg3Applied = await cmdRpc(randomUUID(), { type: 'apply', proposalId: pg3Pid, expectedVersion: 1 });
+    assert.equal(pg3Applied.status, 'applied');
+    const pg3UndoPrev = await undoPreviewRpc(pg3Pid);
+    assert.equal(pg3UndoPrev.canUndo, true);
+    assert.deepEqual(pg3UndoPrev.conflicts, []);
+    const pg3Undone = await cmdRpc(randomUUID(), { type: 'undo', proposalId: pg3Pid, expectedVersion: 2, reason: 'PG-3安全撤销' });
+    assert.equal(pg3Undone.status, 'undone');
+    assert.equal(materialize(await fixture.snapshot(userA)).prepTasks.find(t => t.id === 'c1-other').title, '同组无冲突兄弟任务');
+
+    // PG-4b + legacy uppercase UUID + non-UUID mixed-case + P3-2 SQL-vs-TS risks parity + P1-2 raw DB URL preservation
+    const freshObs = await readDot(true);
+    const upperNewId = randomUUID().toUpperCase();
+    const lowerNewId = upperNewId.toLowerCase();
+    const urlNotes = '复习讲义见 https://example.test/calc-notes-ch3 含原链接';
+    const pg4Pid = randomUUID();
+    const pg4Raw = JSON.stringify(baseEnvelope([
+      { action: 'create', taskId: upperNewId, courseId: 'school-0', week: targetWeek, title: '大写UUID新建目标', notes: urlNotes, estimateMinutes: 30, reason: 'PG-4b新建' },
+      { action: 'merge', taskId: 'merge-src', targetTaskId: upperNewId, reason: 'PG-4b合并到大写UUID' },
+      { action: 'edit', taskId: legacyUpperUuid, fields: { title: '既有大写UUID已编辑' }, reason: '既有大写UUID兼容' },
+      { action: 'edit', taskId: 'Task-Mixed-Case', fields: { notes: urlNotes }, reason: '保留非UUID大小写与原URL' },
+    ], { proposalId: pg4Pid, termId: term.id, targetWeek, snapshotId: freshObs.snapshotId }));
+
+    // Mixed-case self-merge rejected in SQL parser too.
+    await assert.rejects(previewRpc(JSON.stringify(baseEnvelope([
+      { action: 'merge', taskId: upperNewId, targetTaskId: lowerNewId, reason: '自合并拒绝' },
+    ], { termId: term.id, targetWeek, snapshotId: freshObs.snapshotId }))), { code: '22023' });
+
+    const pg4Preview = await previewRpc(pg4Raw);
+    assert.equal(pg4Preview.ok, true);
+    // P3-2 parity: TS simulation and SQL preview produce identical risks (school-2 is unaffected so excluded).
+    const parsedPg4 = validateProposalEnvelope(pg4Raw);
+    assert.equal(parsedPg4.ok, true);
+    const tsSimPg4 = simulateDotProposal(parsedPg4.proposal, materialize(freshObs.rows), {
+      snapshotId: freshObs.snapshotId, termId: freshObs.termId, targetWeek: freshObs.targetWeek,
+      currentWeek: freshObs.week, timezone: freshObs.timezone, asOfMs: Date.parse(freshObs.serverNow),
+    });
+    assert.equal(tsSimPg4.ok, true);
+    assert.deepEqual(pg4Preview.preview.risks, tsSimPg4.preview.risks);
+    assert.equal(pg4Preview.preview.risks.some(r => r.includes('课程 school-2')), false);
+
+    // P1-2: preview returns redacted notes, while save + apply stores raw unredacted URL in desk_entities!
+    const createdPreviewEffect = pg4Preview.effects.tasks.find(t => t.id === lowerNewId);
+    assert.ok(createdPreviewEffect);
+    assert.equal(createdPreviewEffect.after.notes, '复习讲义见 [链接或凭据已省略] 含原链接');
+
+    await cmdRpc(randomUUID(), { type: 'save', proposalJson: pg4Raw, expectedEffects: pg4Preview.effects });
+    const pg4Applied = await cmdRpc(randomUUID(), { type: 'apply', proposalId: pg4Pid, expectedVersion: 1 });
+    assert.equal(pg4Applied.status, 'applied');
+
+    const postApplyTasks = materialize(await fixture.snapshot(userA)).prepTasks;
+    assert.equal(postApplyTasks.find(t => t.id === lowerNewId).notes, urlNotes);
+    assert.equal(postApplyTasks.find(t => t.id === 'merge-src').mergedInto, lowerNewId);
+    assert.equal(postApplyTasks.find(t => t.id === legacyUpperUuid).title, '既有大写UUID已编辑');
+    assert.equal(postApplyTasks.find(t => t.id === 'Task-Mixed-Case').notes, urlNotes);
+    // Proposal detail readback remains redacted!
+    const pg4Detail = await detailRpc(pg4Pid);
+    assert.equal(pg4Detail.effects.tasks.find(t => t.id === lowerNewId).after.notes, '复习讲义见 [链接或凭据已省略] 含原链接');
+
+    // Undo PG-4b cleanly restores legacyUpperUuid, Task-Mixed-Case, merge-src, and voids lowerNewId.
+    const pg4UndoPrev = await undoPreviewRpc(pg4Pid);
+    assert.equal(pg4UndoPrev.canUndo, true);
+    const pg4Undone = await cmdRpc(randomUUID(), { type: 'undo', proposalId: pg4Pid, expectedVersion: 2, reason: 'PG-4b安全撤销' });
+    assert.equal(pg4Undone.status, 'undone');
+    const postUndoTasks = materialize(await fixture.snapshot(userA)).prepTasks;
+    assert.equal(postUndoTasks.find(t => t.id === lowerNewId).disposition, 'voided');
+    assert.equal(postUndoTasks.find(t => t.id === legacyUpperUuid).title, '既有大写UUID任务');
+    assert.equal(postUndoTasks.find(t => t.id === 'merge-src').disposition, 'active');
   } finally {
     await fixture.db.close();
   }

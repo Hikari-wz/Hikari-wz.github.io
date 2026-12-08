@@ -247,6 +247,23 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await ready(first);
     const freshOriginal = await json(first);
     assert.ok(freshOriginal.revision.snapshotId && freshOriginal.revision.snapshotId !== original.revision.snapshotId);
+    // Probe BR-1 (P1-2): same-tab bound preview/save with URL in notes must normalize redaction consistently
+    // without false diff mismatch, while keeping rendered preview/detail redacted.
+    const urlProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
+      termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成含链接备注提案',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{notes:'复习讲义见 https://example.test/calc-notes-ch3'},reason:'附参考链接 https://example.test/ref'}]};
+    await input.fill(JSON.stringify(urlProposal));
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').waitFor({state:'visible'});
+    assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /原快照模拟与云端业务差异不一致/);
+    const urlPreviewHtml = await first.locator('[data-proposal-preview]').innerHTML();
+    assert.match(urlPreviewHtml, /\[链接或凭据已省略\]/);
+    assert.doesNotMatch(urlPreviewHtml, /example\.test\/calc-notes-ch3|example\.test\/ref/);
+    await button(first,'save-proposal').click();
+    await first.locator('[data-proposal-detail]').filter({hasText:'合成含链接备注提案'}).waitFor();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    assert.doesNotMatch(await first.locator('[data-proposal-detail]').innerHTML(), /example\.test\/calc-notes-ch3|example\.test\/ref/);
+
     const rejectProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'不应生效的标题'},reason:'合成拒绝测试'}]};

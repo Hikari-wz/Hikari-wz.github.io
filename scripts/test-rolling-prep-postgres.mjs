@@ -408,6 +408,101 @@ try {
   assert.equal((await observer.query('select count(*)::int as count from desk_private.dot_snapshots where user_id=$1',
     [userB])).rows[0].count,1);
   console.log('Dot snapshot over 64 MiB returned capacity status without a new binding. Fixed-bound history remained readable.');
+
+  // Phase 3 review regressions on real PostgreSQL: PG-1, PG-2, PG-3, PG-4b.
+  const reviewUser = randomUUID();
+  await observer.query('insert into auth.users values($1)', [reviewUser]);
+  const reviewFixture = academic();
+  const pgDates = (await observer.query(`
+    with w as (select date_trunc('week', (clock_timestamp() at time zone 'Asia/Shanghai') + interval '14 days')::date as cur)
+    select to_char(cur, 'YYYY-MM-DD') as cur,
+      to_char(cur + 7, 'YYYY-MM-DD') as nxt,
+      to_char(cur - 35, 'YYYY-MM-DD') as term_from,
+      to_char(cur + 63, 'YYYY-MM-DD') as term_through
+    from w
+  `)).rows[0];
+  const pgCurrentWeek = pgDates.cur;
+  const pgTargetWeek = pgDates.nxt;
+  const pgSundayIso = new Date(Date.parse(pgCurrentWeek + 'T00:00:00Z') + 6 * 86_400_000 + 13 * 3_600_000).toISOString();
+  const pgMondayIso = new Date(Date.parse(pgTargetWeek + 'T00:00:00Z')).toISOString();
+  const legacyUpperUuid = 'DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD';
+  reviewFixture.term.from = pgDates.term_from;
+  reviewFixture.term.through = pgDates.term_through;
+  reviewFixture.data.settings.timezone = 'Asia/Shanghai';
+  reviewFixture.data.prepTasks = [
+    { id: 'c1-done', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '已完成历史项', notes: '', done: true, position: 1 },
+    { id: 'c1-collide', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '同位未完成项', notes: '', done: false, position: 1 },
+    { id: 'c1-other', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '兄弟无冲突项', notes: '', done: false, position: 2 },
+    { id: 'merge-src', courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '合并来源', notes: '', done: false, position: 0 },
+    { id: legacyUpperUuid, courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '既有大写UUID项', notes: '', done: false, position: 1 },
+  ];
+  await begin(a, reviewUser);
+  await a.query('select public.desk_commit($1,$2)', [randomUUID(), JSON.stringify(diff([], reviewFixture.data))]);
+  await a.query('commit');
+  await observer.query('select desk_private.enable_rolling_prep($1)', [reviewUser]);
+  await observer.query('select desk_private.set_dot_proposal_writes($1,true)', [reviewUser]);
+  await observer.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1', [reviewUser, pgSundayIso]);
+
+  await begin(a, reviewUser);
+  const pgSundayObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  const pg1SameRaw = JSON.stringify({
+    schemaVersion: 1, proposalId: randomUUID(), termId: reviewFixture.term.id, targetWeek: pgTargetWeek,
+    snapshotId: pgSundayObs.snapshotId, summary: 'PG-1同周预览',
+    operations: [edit('c1-collide', 'PG-2碰撞项编辑')],
+  });
+  const pg1Same = (await a.query('select public.desk_dot_preview($1) as r', [pg1SameRaw])).rows[0].r;
+  assert.equal(pg1Same.ok, true);
+  assert.equal(pg1Same.snapshot.snapshotWeek, pgCurrentWeek);
+  assert.equal(pg1Same.snapshot.crossWeek, false);
+  await a.query('commit');
+
+  await observer.query('update desk_private.prep_coverage set last_accepted_at=$2 where user_id=$1', [reviewUser, pgMondayIso]);
+  await begin(a, reviewUser);
+  // PG-1 cross-week + PG-2 colliding-task edit preview/save/detail/apply/undo
+  const pg1Cross = (await a.query('select public.desk_dot_preview($1) as r', [pg1SameRaw])).rows[0].r;
+  assert.equal(pg1Cross.ok, true);
+  assert.equal(pg1Cross.snapshot.snapshotWeek, pgCurrentWeek);
+  assert.equal(pg1Cross.snapshot.serverWeek, pgTargetWeek);
+  assert.equal(pg1Cross.snapshot.crossWeek, true);
+  const pg2Pid = JSON.parse(pg1SameRaw).proposalId;
+  await command(a, randomUUID(), { type: 'save', proposalJson: pg1SameRaw, expectedEffects: pg1Cross.effects });
+  const pg2Detail = (await a.query('select public.desk_dot_proposal($1) as r', [pg2Pid])).rows[0].r;
+  assert.equal(pg2Detail.stale, false);
+  const pg2Applied = await command(a, randomUUID(), { type: 'apply', proposalId: pg2Pid, expectedVersion: 1 });
+  assert.equal(pg2Applied.status, 'applied');
+  const pg2UndoPrev = (await a.query('select public.desk_dot_undo_preview($1) as r', [pg2Pid])).rows[0].r;
+  assert.equal(pg2UndoPrev.canUndo, true);
+  await command(a, randomUUID(), { type: 'undo', proposalId: pg2Pid, expectedVersion: 2, reason: 'PG-2撤销' });
+
+  // PG-3 sibling edit in colliding group apply/undo + colliding reorder still rejected
+  const pgMonObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  await assert.rejects(a.query('select public.desk_dot_preview($1)', [JSON.stringify({
+    schemaVersion: 1, proposalId: randomUUID(), termId: reviewFixture.term.id, targetWeek: pgTargetWeek,
+    snapshotId: pgMonObs.snapshotId, summary: '碰撞组重排应拒绝',
+    operations: [{ action: 'reorder', courseId: 'school-1', week: pgTargetWeek, taskIds: ['c1-other', 'c1-collide'], reason: '碰撞重排' }],
+  })]), { code: '22023' });
+  const pg3Apply = await save(a, pgMonObs, [edit('c1-other', 'PG-3兄弟项编辑')]);
+  const pg3Applied = await command(a, randomUUID(), pg3Apply);
+  assert.equal(pg3Applied.status, 'applied');
+  const pg3UndoPrev = (await a.query('select public.desk_dot_undo_preview($1) as r', [pg3Apply.proposalId])).rows[0].r;
+  assert.equal(pg3UndoPrev.canUndo, true);
+  await command(a, randomUUID(), { type: 'undo', proposalId: pg3Apply.proposalId, expectedVersion: 2, reason: 'PG-3撤销' });
+
+  // PG-4b uppercase UUID create + merge.targetTaskId + legacy uppercase UUID edit & undo
+  const pgFreshObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  const pgUpperNew = randomUUID().toUpperCase();
+  const pg4Apply = await save(a, pgFreshObs, [
+    { action: 'create', taskId: pgUpperNew, courseId: 'school-0', week: pgTargetWeek, title: 'PG-4b新建', estimateMinutes: 30, reason: '新建' },
+    { action: 'merge', taskId: 'merge-src', targetTaskId: pgUpperNew, reason: '合并到大写UUID' },
+    edit(legacyUpperUuid, 'PG-4b既有大写UUID编辑'),
+  ]);
+  const pg4Applied = await command(a, randomUUID(), pg4Apply);
+  assert.equal(pg4Applied.status, 'applied');
+  const pg4UndoPrev = (await a.query('select public.desk_dot_undo_preview($1) as r', [pg4Apply.proposalId])).rows[0].r;
+  assert.equal(pg4UndoPrev.canUndo, true);
+  await command(a, randomUUID(), { type: 'undo', proposalId: pg4Apply.proposalId, expectedVersion: 2, reason: 'PG-4b撤销' });
+  await a.query('commit');
+  console.log('Phase 3 review regressions PG-1, PG-2, PG-3, PG-4b passed on real PostgreSQL.');
 } finally {
   await Promise.allSettled(clients.map(client => client.end()));
   if (created) await admin.query('drop database ' + name);
