@@ -1,5 +1,5 @@
 import { cloudEnabled, client, owner } from '../desk/client.ts';
-import { openCloudRepository, type VerifiedRead } from '../desk/repository.ts';
+import { DotBindingLimitError, openCloudRepository, type VerifiedRead } from '../desk/repository.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { validDay, monday } from '../study/time.ts';
 import { dotJson, dotSnapshot, snapshotText, type Binding, type DotSnapshot, type Observation } from './snapshot.ts';
@@ -329,8 +329,12 @@ async function mount(root: HTMLElement) {
       if (read.state === 'oversize' && read.history) addHistory(host, read.history.termId, read.history.upper);
       showBinding();
       showExports();
-    } catch {
+    } catch (error) {
       if (ended) return;
+      if (error instanceof DotBindingLimitError) {
+        status.textContent = '已达到 50 条有效规划基线上限。请使用已有基线，或等一条基线到期后再开始新规划。仍可刷新快照。';
+        return;
+      }
       status.textContent = '读取失败，请重试。';
       retry.hidden = false;
       host.replaceChildren();
