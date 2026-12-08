@@ -1,3 +1,4 @@
+import type { DotDelivery } from '../dot/commands.ts';
 import type { Change, Entity } from './entities.ts';
 export interface Pending { id: string; changes: Change[] }
 export interface Cache { rows: Entity[]; pending: Pending[]; initialized: boolean; conflict?: string }
@@ -35,7 +36,7 @@ async function readAccount<T>(user: string, fallback: T, name?: string): Promise
     });
   } finally { db.close(); }
 }
-async function writeAccount(user: string, value: Cache | CommandQueue, name?: string) {
+async function writeAccount(user: string, value: Cache | CommandQueue | DotDelivery | null, name?: string) {
   const db = await database(name);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -51,6 +52,9 @@ export const cacheWrite = (user: string, value: Cache) => writeAccount(user, val
 const commandsDatabase = 'hikari-desk-commands-v2';
 export const commandsRead = (user: string) => readAccount<CommandQueue>(user, { pending: [] }, commandsDatabase);
 export const commandsWrite = (user: string, value: CommandQueue) => writeAccount(user, value, commandsDatabase);
+const dotDatabase = 'hikari-desk-dot-delivery-v1';
+export const dotDeliveryRead = (user: string) => readAccount<DotDelivery | null>(user, null, dotDatabase);
+export const dotDeliveryWrite = (user: string, value: DotDelivery | null) => writeAccount(user, value, dotDatabase);
 export async function exclusive<T>(user: string, task: () => Promise<T>): Promise<T> {
   if (!navigator.locks) return Promise.reject(new Error('浏览器不支持可靠的多窗口写入锁，请更新浏览器。'));
   return await navigator.locks.request('hikari-desk-' + user, task);

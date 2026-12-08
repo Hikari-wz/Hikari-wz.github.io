@@ -117,6 +117,49 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await login(second,'a@example.test',dotRoute,false);
     await ready(second);
 
+    const proposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:original.revision.snapshotId,
+      termId:original.termId,targetWeek:original.targetWeek,summary:'合成跨设备审核',
+      operations:[{action:'edit',taskId:'rolling-target',fields:{title:'合成审核后标题'},reason:'合成练习'}]};
+    const input = first.locator('[data-proposal-input]');
+    await input.fill(JSON.stringify({...proposal,snapshotId:crypto.randomUUID()}));
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-delivery-state]').filter({hasText:'snapshotId 不一致'}).waitFor();
+    await first.locator('[data-proposal-file]').setInputFiles({name:'synthetic.json',mimeType:'application/json',
+      buffer:Buffer.from(JSON.stringify(proposal))});
+    await button(first,'preview-proposal').click();
+    await button(first,'save-proposal').click();
+    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    await button(second,'list-proposals').click();
+    await button(second,'open-proposal').click();
+    if (artifactDir) {
+      await mkdir(artifactDir,{recursive:true});
+      await second.locator('[data-proposal-detail]').screenshot({path:join(artifactDir,'dot-pending-review.png')});
+    }
+    const sent = [];
+    second.on('request',req => {
+      if(req.url().endsWith('/desk_dot_command')) sent.push(req.postDataJSON().operation_id);
+    });
+    await second.route('**/rest/v1/rpc/desk_dot_command',async route => {
+      assert.equal((await route.fetch()).status(),200);
+      await route.abort();
+    },{times:1});
+    second.once('dialog',d => d.accept());
+    await button(second,'apply-proposal').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'提交结果未知'}).waitFor();
+    await second.reload();
+    await ready(second);
+    await button(second,'recover-dot').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
+    assert.equal(sent.length,2);
+    assert.equal(sent[0],sent[1]);
+    assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title,'合成审核后标题');
+    await button(second,'preview-undo').click();
+    await second.getByLabel('撤销理由').fill('合成安全撤销');
+    await button(second,'undo-proposal').click();
+    await second.locator('[data-delivery-state]').filter({hasText:'已撤销'}).waitFor();
+    assert.equal((await json(second)).prep.tasks.find(t => t.id==='rolling-target').title,
+      original.prep.tasks.find(t => t.id==='rolling-target').title);
+    console.log('Dot proposal file, frozen binding, second-device approval, lost response, same UUID recovery and undo verified.');
     if (artifactDir) await mkdir(artifactDir,{recursive:true});
     for (const [name,page] of [['desktop',first],['mobile',second]]) {
       for (const theme of ['light','dark']) {

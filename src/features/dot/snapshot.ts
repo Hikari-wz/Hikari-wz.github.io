@@ -16,7 +16,7 @@ interface ExecutionWeek {
   courses: { courseId: string; total: number; done: number; moved: number; archived: number; merged: number }[] | null;
 }
 export interface Observation {
-  protocol: 2; serverNow: string; timezone: string; week: string; start: string; end: string;
+  dotWritesEnabled?: boolean; protocol: 2; serverNow: string; timezone: string; week: string; start: string; end: string;
   startedAt: string; initialWeek: string; upper: number; targetWeek: string; windowStart: string;
   termId: string | null; snapshotId: string | null; expiresAt: string | null;
   rows: Entity[]; versions: unknown[];

@@ -1,0 +1,185 @@
+import type { CloudRepository } from '../desk/repository.ts';
+import type { DotCommand } from './commands.ts';
+import { DOT_PROPOSAL_MAX_BYTES, validateProposalEnvelope, type ProposalPreview } from './proposal.ts';
+
+const statuses: Record<string,string> = { pending: '待审核', rejected: '已拒绝', applied: '已执行', undone: '已撤销' };
+const actions = { reschedule:'改期', create:'新增', edit:'编辑', merge:'合并', archive:'归档', reorder:'排序' };
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function fields(label: string, value: unknown) {
+  const details = el('details');
+  details.append(el('summary', label), el('pre', JSON.stringify(value,null,2)));
+  return details;
+}
+function showPreview(preview: ProposalPreview) {
+  const box = el('div');
+  box.append(el('h3', preview.summary), el('p', '影响 ' + preview.affectedTaskCount + ' 项，保留 ' + preview.unchangedTaskCount + ' 项。'));
+  const items = el('ol');
+  for (const item of preview.items) {
+    const row = el('li', actions[item.action] + ' · ' + item.taskIds.join('、') + ' · ' + item.reason);
+    row.append(fields('调整前后', {调整前:item.before, 调整后:item.after}));
+    items.append(row);
+  }
+  box.append(items);
+  for (const week of preview.load) {
+    box.append(el('p', week.week + ' · 待执行估时 ' + week.after.estimatedMinutes + ' 分钟 · 缺估时 ' +
+      week.after.unestimatedCount + ' 项 · 校内剩余 ' + (week.schoolRemaining ?? '未知') + ' 分钟'),
+      fields('课程负荷与取舍',week.courses));
+  }
+  for (const note of [...preview.risks,...preview.unknowns]) box.append(el('p',note));
+  if (preview.groupOrders.length) box.append(fields('调整前后组内顺序',preview.groupOrders));
+  return box;
+}
+export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
+  binding: () => string | false | undefined, refresh: () => Promise<void>) {
+  const find = <T extends HTMLElement>(selector:string) => root.querySelector<T>(selector)!;
+  const state = find('[data-plan-state]');
+  const controls = find<HTMLFieldSetElement>('[data-plan-controls]');
+  const raw = find<HTMLTextAreaElement>('[data-proposal-input]');
+  const file = find<HTMLInputElement>('[data-proposal-file]');
+  const preview = find('[data-proposal-preview]');
+  const history = find('[data-proposal-list]');
+  const detail = find('[data-proposal-detail]');
+  const feedback = find('[data-delivery-state]');
+  const listButton = find<HTMLButtonElement>('[data-action=list-proposals]');
+  const recover = find<HTMLButtonElement>('[data-action=recover-dot]');
+  let enabled: boolean | undefined;
+  let busy = false;
+  let revision = 0;
+  const bound = () => root.contains(raw);
+  async function pending() {
+    const entry = await dot.pending();
+    recover.hidden = !entry;
+    if (entry) feedback.textContent = (entry.receipt ? '服务器已提交，待复读' : '提交结果待查询') + ' · ' + entry.command.type + ' · ' + entry.id;
+  }
+  async function run(task: () => Promise<void>) {
+    if (busy || !bound()) return;
+    busy = true;
+    try { await task(); }
+    catch (error) {
+      if (bound()) feedback.textContent = error instanceof Error ? error.message : '读取失败，请重试。';
+      if (bound()) recover.hidden = !(await dot.pending().catch(() => null));
+    } finally { busy = false; }
+  }
+  function button(label:string, action:string, task:()=>Promise<void>) {
+    const node = el('button',label);
+    node.type = 'button'; node.className = 'study-action'; node.dataset.action = action;
+    node.onclick = () => void run(task);
+    return node;
+  }
+  async function submit(command: DotCommand) {
+    if (!enabled) throw new Error('请先刷新并确认云端写入状态。');
+    const result = await dot.submit(command);
+    await confirmed(result);
+  }
+  async function confirmed({receipt, detail:record}: Awaited<ReturnType<typeof dot.submit>>) {
+    if (!bound()) return;
+    await refresh();
+    if (!bound()) return;
+    feedback.textContent = '已核对云端回执 ' + receipt.operationId + ' · ' + statuses[receipt.status] + ' · ' + receipt.acceptedAt;
+    recover.hidden = true;
+    renderDetail(record);
+    await list();
+  }
+  function renderDetail(record: Awaited<ReturnType<typeof dot.read>>) {
+    detail.replaceChildren(el('h3',record.summary),el('p',statuses[record.status] + ' · ' + record.proposalId + ' · 版本 ' + record.version),
+      el('p','原观察 ' + record.snapshotObservedAt + ' · 目标周 ' + record.targetWeek + (record.crossWeek ? ' · 已跨周复核' : '')),
+      showPreview(record.preview),fields('当前投入与审计记录',{
+        创建账户:record.createdBy, 决定账户:record.decidedBy, 决定时间:record.decisionAt, 决定理由:record.decisionReason,
+        执行时间:record.executedAt, 撤销理由:record.undoReason, 学习分钟:record.liveRecordedSchoolMinutes,
+        执行回执:record.appliedResult, 撤销回执:record.undoneResult, 当前版本:record.currentTaskVersions,
+      }));
+    if (record.stale) {
+      detail.append(el('p','规划依据已改变，请刷新并新建提案。'), fields('冲突字段',record.conflicts));
+    }
+    if (!enabled || !record.dotWritesEnabled) return;
+    const ids = { proposalId: record.proposalId as string, expectedVersion: record.version as number };
+    if (record.status === 'pending' && !record.stale) {
+      detail.append(button('批准并执行整批调整','apply-proposal',async () => {
+        if (confirm('确认批准并执行这份提案的全部任务调整？')) await submit({type:'apply',...ids});
+      }));
+    }
+    if (record.status !== 'pending' && !(record.status === 'applied' && record.isLatestApplied)) return;
+    const reason = el('input');
+    reason.maxLength = 500;
+    const label = el('label', record.status === 'pending' ? '拒绝理由' : '撤销理由');
+    label.className = 'study-field'; label.append(reason); detail.append(label);
+    function justification() {
+      if (!reason.value.trim()) { reason.focus(); throw new Error('请填写理由。'); }
+      return reason.value.trim();
+    }
+    if (record.status === 'pending') {
+      detail.append(button('拒绝提案','reject-proposal',async () => submit({type:'reject',...ids,reason:justification()})));
+    } else {
+      const target = el('div');
+      detail.append(button('预览撤销','preview-undo',async () => {
+        const plan = await dot.read('desk_dot_undo_preview',{proposal_id:ids.proposalId});
+        target.replaceChildren(fields(plan.canUndo ? '将恢复的字段' : '无法安全撤销',plan.canUndo ? plan.items : plan.conflicts));
+        (target.firstChild as HTMLDetailsElement).open = true;
+        if (plan.canUndo) target.append(button('确认整批撤销','undo-proposal',async () =>
+          submit({type:'undo',...ids,reason:justification()})));
+      }),target);
+    }
+  }
+  async function list(cursor: number | null = null) {
+    if (enabled === undefined) return;
+    const epoch = revision;
+    const page = await dot.read('desk_dot_proposals',{before_seq:cursor,page_size:20});
+    if (epoch !== revision || !bound()) return;
+    if (!cursor) history.replaceChildren();
+    history.querySelector('[data-action=more-proposals]')?.remove();
+    const rows = el('ul');
+    for (const row of page.proposals) {
+      const li = el('li');
+      li.append(button(statuses[row.status] + ' · ' + row.summary,'open-proposal',async () => {
+        const record = await dot.read('desk_dot_proposal',{proposal_id:row.proposalId});
+        if (epoch === revision && record) renderDetail(record);
+      }));
+      rows.append(li);
+    }
+    history.append(rows.children.length ? rows : el('p','暂无云端提案。'));
+    if (page.hasMore) history.append(button('下一页','more-proposals',() => list(page.nextBeforeSeq)));
+  }
+  raw.oninput = () => preview.replaceChildren();
+  file.onchange = () => void run(async () => {
+    const blob = file.files?.[0];
+    if (!blob) return;
+    preview.replaceChildren();
+    if (blob.size > DOT_PROPOSAL_MAX_BYTES) throw new Error('文件超过 256 KiB。');
+    raw.value = new TextDecoder('utf-8',{fatal:true}).decode(await blob.arrayBuffer());
+    raw.focus();
+  });
+  find('[data-action=preview-proposal]').onclick = () => void run(async () => {
+    const input = raw.value;
+    preview.replaceChildren();
+    const parsed = validateProposalEnvelope(input);
+    if (!parsed.ok) { preview.append(el('pre',parsed.issues.map(i => i.path + ' · ' + i.message).join('\n'))); return; }
+    const original = binding();
+    if (original === false || (original && original !== parsed.proposal.snapshotId)) throw new Error('提案与当前绑定的原始 snapshotId 不一致。');
+    const epoch = revision;
+    const result = await dot.read('desk_dot_preview',{proposal_json:input});
+    if (epoch !== revision || input !== raw.value) return;
+    if (!result.ok) { preview.append(el('pre',JSON.stringify(result.conflicts,null,2))); return; }
+    preview.append(showPreview(result.preview));
+    if (enabled && result.dotWritesEnabled) preview.append(button('保存为云端待审核提案','save-proposal',async () => {
+      if (epoch !== revision || input !== raw.value) throw new Error('输入或观察已改变，请重新预览。');
+      await submit({type:'save',proposalJson:input,expectedEffects:result.effects});
+    }));
+  });
+  listButton.onclick = () => void run(() => list());
+  recover.onclick = () => void run(async () => confirmed(await dot.recover()));
+  return {
+    access(value: boolean | undefined) {
+      enabled = value; revision++;
+      controls.hidden = value !== true;
+      listButton.hidden = value === undefined;
+      preview.replaceChildren(); history.replaceChildren(); detail.replaceChildren();
+      state.textContent = value === true ? '共用登录账户。保存后由所有者审核，批准时整批执行。' :
+        value === false ? '提案写入已暂停，可读取操作历史。' : '当前云端状态尚未确认或数据库尚未支持提案。';
+      void pending().catch(() => {});
+    },
+  };
+}

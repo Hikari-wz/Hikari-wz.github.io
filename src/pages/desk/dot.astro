@@ -35,8 +35,25 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
           </div>
         </> : <p>Dot Workspace 需要云端模式。请使用已配置云端数据的工作台。</p>}
       </section>
-      <section class="study-card"><h2>计划调整</h2><p>提案、审核和执行将在后续阶段开放。</p></section>
-      <section class="study-card"><h2>操作历史</h2><p>提案审核与执行记录将在后续阶段开放。</p></section>
+      <section class="study-card" data-dot-plan>
+        <h2>计划调整</h2>
+        <p data-plan-state>读取已确认的云端快照后可查看计划调整。</p>
+        <fieldset data-plan-controls hidden>
+          <legend>提交待审核提案</legend>
+          <label class="study-field">提案 JSON<textarea data-proposal-input rows="7"></textarea></label>
+          <label class="study-field">导入 UTF-8 JSON（最多 256 KiB）<input type="file" accept=".json,application/json" data-proposal-file /></label>
+          <button type="button" class="study-action" data-action="preview-proposal">预览计划调整</button>
+          <div data-proposal-preview></div>
+        </fieldset>
+      </section>
+      <section class="study-card" data-dot-proposals>
+        <h2>操作历史</h2>
+        <p role="status" data-delivery-state></p>
+        <button class="study-action" data-action="recover-dot" hidden>查询并重试原命令</button>
+        <button class="study-action" data-action="list-proposals" hidden>读取云端提案</button>
+        <div data-proposal-list></div>
+        <div data-proposal-detail></div>
+      </section>
     </div>
   </div>
 </Site>
@@ -56,4 +73,9 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
   }
   [data-dot-summary] :global(details) { margin-block: .9rem; }
   [data-dot-summary] :global(p), [data-dot-summary] :global(td), [data-dot-binding] { overflow-wrap: anywhere; }
+  [data-plan-controls] { border: 0; padding: 0; min-width: 0; }
+  [data-plan-controls] label { margin: .75rem 0; }
+  [data-dot-plan], [data-dot-proposals] { min-width: 0; overflow-wrap: anywhere; }
+  [data-dot-plan] :global(pre), [data-dot-proposals] :global(pre) { white-space: pre-wrap; }
+  [data-dot-proposals] :global(li) { margin-block: .65rem; }
 </style>
