@@ -106,6 +106,7 @@ begin
   observed := (status->>'serverNow')::timestamptz;
   current_week := (status->>'week')::date;
   target := coalesce(target_week,current_week+7);
+  if not bind and target<current_week and extract(isodow from target)=1 then target := current_week+7; end if;
   if bind is null or extract(isodow from target)<>1 or target<current_week or target>current_week+364 then
     raise exception 'Invalid Dot planning week' using errcode='22023';
   end if;

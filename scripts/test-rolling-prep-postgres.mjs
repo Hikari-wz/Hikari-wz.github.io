@@ -125,6 +125,23 @@ try {
   assert.deepEqual(await counts(), before);
   console.log('Final graph failure rolled back both tasks, versions, events and receipts.');
 
+  await begin(a);
+  await begin(b);
+  const changed = change(third.id, 1, { ...third, title: 'Version for the atomic Dot observation' });
+  await v2(a, randomUUID(), [changed], [{ id: third.id, expected: 1, action: 'edit' }]);
+  const dotWaiting = b.query('select public.desk_dot_read(null,null,true) as observation');
+  await waitForB();
+  await a.query('commit');
+  const consistent = (await dotWaiting).rows[0].observation;
+  assert.equal(consistent.rows.find(row => row.id === third.id).payload.title, changed.payload.title);
+  const observedVersion = consistent.versions.find(row => row.id === third.id).version;
+  assert.equal(observedVersion,2);
+  await b.query('commit');
+  const { manifest } = (await observer.query('select manifest from desk_private.dot_snapshots where id=$1',
+    [consistent.snapshotId])).rows[0];
+  assert.equal(manifest.rows.find(row => row.id === third.id).version, observedVersion);
+  console.log('Dot read waited on a concurrent Prep write and bound the version shown in its business snapshot.');
+
   const academicUser = randomUUID();
   const academicTimer = rollingAcademicFixture();
   await observer.query('insert into auth.users values($1)', [academicUser]);

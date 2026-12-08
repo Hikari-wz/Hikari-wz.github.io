@@ -194,10 +194,12 @@ try {
   const contextB=await browser.newContext({baseURL:base});
   const a=await contextA.newPage(),b=await contextB.newPage();
   const errors=[];for(const page of [a,b]) {page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(12000);}
-  async function login(page,email='a@example.test',route='/desk/study/') {
+  async function login(page,email='a@example.test',route='/desk/study/', waitForSync = true) {
     await page.goto(route);await page.getByLabel('邮箱',{exact:true}).fill(email);
     await page.getByLabel('密码',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'登录',exact:true}).click();
-    try { await page.locator('[data-sync]').filter({hasText:'已同步'}).waitFor(); } catch (error) { console.log('LOGIN DEBUG',await page.locator('body').innerText(),errors); throw error; }
+    if (waitForSync) {
+      try { await page.locator('[data-sync]').filter({hasText:'已同步'}).waitFor(); } catch (error) { console.log('LOGIN DEBUG',await page.locator('body').innerText(),errors); throw error; }
+    }
   }
   const deskPath = '/desk/';
   const taskLink = page => page.getByRole('link', { name: '打开待办中心（新标签页）', exact: true });

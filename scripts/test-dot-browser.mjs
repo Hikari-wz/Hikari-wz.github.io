@@ -9,6 +9,8 @@ export async function testDotBrowser({ browser, devices, base, login }) {
   const second = await mobile.newPage();
   const artifactDir = process.env.ROLLING_PREP_SCREENSHOTS;
   const errors = [];
+  let normalReads = 0;
+  first.on('request', request => { if (request.url().endsWith('/rpc/desk_snapshot')) normalReads++; });
   for (const page of [first,second]) page.on('pageerror', error => errors.push(error.message));
   const status = page => page.locator('[data-dot-status]');
   const json = page => page.locator('[data-dot-json]').inputValue().then(JSON.parse);
@@ -23,7 +25,7 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await first.getByRole('link',{name:/进入 Dot Workspace/}).click();
     await first.getByRole('heading',{name:'登录账户'}).waitFor();
     assert.equal(await first.locator('[data-task-id]').count(),0);
-    await login(first,'a@example.test',dotRoute);
+    await login(first,'a@example.test',dotRoute,false);
     await ready(first);
     const unbound = await json(first);
     assert.equal(unbound.revision.snapshotId,null);
@@ -81,15 +83,21 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     assert.equal((await json(first)).revision.snapshotId,null);
     assert.ok(await button(first,'bind').isDisabled());
     await first.unroute('**/rest/v1/rpc/desk_dot_read');
+    await first.route('**/rest/v1/rpc/desk_dot_read',route => route.fulfill({status:404,
+      json:{code:'PGRST202',message:'synthetic old database'}}));
+    await button(first,'retry').click();
+    await status(first).filter({hasText:'尚未支持 Dot 快照'}).waitFor();
+    assert.ok(await button(first,'bind').isDisabled());
+    await first.unroute('**/rest/v1/rpc/desk_dot_read');
     await button(first,'retry').click();
     await ready(first);
-    await login(second,'b@example.test',dotRoute);
+    await login(second,'b@example.test',dotRoute,false);
     await ready(second);
     assert.ok((await json(second)).prep.tasks.every(item => item.id !== 'rolling-target'));
     assert.equal((await json(second)).revision.snapshotId,null);
     await second.getByRole('button',{name:'退出登录',exact:true}).click();
     await second.getByRole('heading',{name:'登录账户'}).waitFor();
-    await login(second,'a@example.test',dotRoute);
+    await login(second,'a@example.test',dotRoute,false);
     await ready(second);
 
     if (artifactDir) await mkdir(artifactDir,{recursive:true});
@@ -104,6 +112,7 @@ export async function testDotBrowser({ browser, devices, base, login }) {
     await first.getByRole('heading',{name:'登录账户'}).waitFor();
     assert.equal(await first.locator('[data-task-id]').count(),0);
     assert.equal(await first.locator('[data-dot-json]').count(),0);
+    assert.equal(normalReads,0);
     assert.deepEqual(errors,[]);
     console.log('Dot browser: unchanged four cards, anonymous protection, shared DTO copy/download, bound refresh, history, outage, logout, account isolation, keyboard and two themes verified.');
   } finally { await context.close(); await mobile.close(); }

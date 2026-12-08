@@ -126,7 +126,7 @@ async function mount(root: HTMLElement) {
     host.replaceChildren();
     const { prep, academic, study } = snapshot;
     const names = new Map(academic.courses.map(course => [course.subjectId, course.label]));
-    const label = (id: string) => names.get(id) ?? id;
+    const label = (id: string) => Object.hasOwn(academic.courseLabels, id) ? academic.courseLabels[id] : id;
     const byId = new Map(prep.tasks.map(task => [task.id, task]));
     const taskRows = (ids: string[]) => {
       const list = element('ul');

@@ -119,6 +119,7 @@ export function dotSnapshot(read: VerifiedRead, selectedTerm: string | null, sel
   const confirmedAt = observation ? new Date(at).toISOString() : null;
   return {
     schemaVersion: 1 as const, generatedAt: confirmedAt, timezone, currentWeek, targetWeek, termId,
+    weekBoundary: observation ? { start: new Date(observation.start).toISOString(), end: new Date(observation.end).toISOString() } : null,
     sync: { state: read.state, confirmedAt, pendingCount: read.pendingCount },
     revision: { snapshotId: observation?.snapshotId ?? null, protocol: observation?.protocol ?? null, observedAt: confirmedAt,
       expiresAt: observation?.expiresAt ? new Date(observation.expiresAt).toISOString() : null },
@@ -126,6 +127,8 @@ export function dotSnapshot(read: VerifiedRead, selectedTerm: string | null, sel
     academic: {
       term: term ? { id: term.id, name: snapshotText(term.name), from: term.from, through: term.through, archived: term.archived } : null,
       stage: term ? stageAt(inputs, term, clock).stage : null, courses, schedule: exams, results,
+      courseLabels: Object.fromEntries(data.subjects.filter(subject => subject.track === 'school')
+        .map(subject => [subject.id, subjectName(subject.id)])),
       reviews: data.reviews.filter(review => weekKeys.includes(review.week)).map(review =>
         Object.fromEntries(Object.entries(review).map(([key, value]) => [key, snapshotText(value)]))),
       feedback: term ? weekKeys.filter(week => week <= currentWeek).flatMap(week =>
