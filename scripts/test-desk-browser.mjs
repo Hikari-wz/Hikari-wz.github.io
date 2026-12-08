@@ -11,6 +11,7 @@ import { deskDatabase, userA, userB } from './fixtures/desk-db.mjs';
 import { academic, record } from './fixtures/academic.mjs';
 import { diff, materialize } from '../src/features/desk/entities.ts';
 import { testPrepBrowser, testRollingPrepBrowser } from './test-prep-browser.mjs';
+import { testDotBrowser } from './test-dot-browser.mjs';
 
 const database=await deskDatabase();
 await database.commit(userA,randomUUID(),diff([],academic().data));
@@ -91,6 +92,17 @@ const server=createServer(async(req,res)=>{
     if(url.pathname.startsWith('/auth/v1/')) {
       let raw='';for await(const chunk of req)raw+=chunk;
       const input=raw?JSON.parse(raw):{};
+      if(url.pathname.endsWith('/desk_dot_read')) {
+        return send(200,(await database.as(id,'select public.desk_dot_read($1,$2,$3) as data',
+          [input.term_id,input.target_week,input.bind])).rows[0].data);
+      }
+      if(url.pathname.endsWith('/desk_dot_binding')) {
+        return send(200,(await database.as(id,'select public.desk_dot_binding($1) as data',[input.snapshot_id])).rows[0].data);
+      }
+      if(url.pathname.endsWith('/desk_dot_history')) {
+        return send(200,(await database.as(id,'select public.desk_dot_history($1,$2,$3,$4) as data',
+          [input.term_id,input.upper_seq,input.after_seq,input.after_item])).rows[0].data);
+      }
       if(url.pathname.endsWith('/token')) {
         const id=input.email==='a@example.test'?userA:userB;
         if(input.password!=='synthetic-password') return send(400,{message:'Invalid login credentials'});
@@ -436,6 +448,7 @@ try {
   console.log('Logout privacy, different-account cache isolation and mobile-width layout verified.');
   await testPrepBrowser({ browser, devices, base, login, database, files, synthetic });
   await testRollingPrepBrowser({ browser, devices, base, login, database, loadLegacyStudy });
+  await testDotBrowser({ browser, devices, base, login });
 } finally {
   await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await database.db.close();
   if (legacyDir) await rm(legacyDir, { recursive: true, force: true });

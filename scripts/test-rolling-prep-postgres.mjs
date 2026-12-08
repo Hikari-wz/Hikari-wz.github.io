@@ -210,6 +210,35 @@ try {
   await a.query('commit');
   console.log('History 5,499 events cold: 55 calls / %s ms. Warm: 0 calls / %s ms. Increment: 1 call.',
     coldMs.toFixed(1), warmMs.toFixed(1));
+  await begin(a, userB);
+  const startDot = performance.now();
+  const { dot } = (await a.query('select public.desk_dot_read(null,null,true) as dot')).rows[0];
+  const dotMs = performance.now() - startDot;
+  assert.ok(dot.snapshotId && dot.historyStats.length === 4);
+  assert.equal(dot.rows.filter(row => row.kind === 'prepTasks').length, 500);
+  assert.ok(dot.historySummary.length < 30);
+  assert.equal(dot.upper, 5001);
+  await a.query('commit');
+  await begin(b, userA);
+  assert.equal((await b.query('select public.desk_dot_binding($1) as binding',[dot.snapshotId])).rows[0].binding,null);
+  await b.query('commit');
+  await begin(b, userB);
+  let cursor = { seq: 0, itemIndex: 0 };
+  let historyCount = 0;
+  for (;;) {
+    const { page } = (await b.query('select public.desk_dot_history($1,$2,$3,$4) as page',
+      [dot.termId, dot.upper, cursor.seq, cursor.itemIndex])).rows[0];
+    assert.equal(page.upper,dot.upper);
+    assert.ok(page.events.length<=100);
+    historyCount+=page.events.length;
+    cursor=page.events.at(-1);
+    if (!page.hasMore) break;
+  }
+  assert.equal(historyCount,5500);
+  await b.query('commit');
+  assert.deepEqual(await scaleBytes(), snapshot);
+  console.log('Dot default response: %d JSON bytes / %s ms with 500 tasks and 5,000 events. Full history: %d events in fixed pages.',
+    Buffer.byteLength(JSON.stringify(dot)),dotMs.toFixed(1),historyCount);
 } finally {
   await Promise.allSettled(clients.map(client => client.end()));
   if (created) await admin.query('drop database ' + name);

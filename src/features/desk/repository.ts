@@ -78,6 +78,7 @@ type CommandReceipt = { skipped: SkippedTask[] };
 type WriteResult = { data: DeskData; outcome: WriteOutcome; skipped?: SkippedTask[] };
 export type { PrepStatus } from './cache.ts';
 type CloudRepository = StudyRepository & {
+  verifiedRead(termId: string | null, targetWeek: string | null, bind?: boolean): Promise<VerifiedRead>;
   updateWithOutcome(change: Update, onLocalCommit?: OnLocalCommit, prep?: PrepWrite): Promise<WriteResult>;
   merge(expected: DeskData, approved: DeskData, tombstones: Entity[], rolling?: boolean): Promise<DeskData>;
   prepStatus(): Promise<PrepStatus>;
@@ -87,6 +88,9 @@ type CloudRepository = StudyRepository & {
   taskVersions(tasks: readonly PrepTask[]): Promise<Record<string, number>>;
   recoverTimer(record: Session, timer: Timer, expectedTimer: number, selections: { id: string; expected: number }[]): Promise<WriteResult>;
 };
+export type VerifiedRead = { state: 'verified'; observation: unknown; pendingCount: 0 } |
+  { state: 'offline' | 'failed' | 'pending' | 'conflict' | 'unavailable' | 'oversize';
+    projection: DeskData | null; pendingCount: number; history?: { termId: string; upper: number } };
 
 async function commandStatus(user: string, queue: CommandQueue): Promise<PrepStatus> {
   const { data, error, status } = await client().rpc('desk_prep_status');
@@ -302,6 +306,35 @@ export async function openCloudRepository(): Promise<CloudRepository> {
     });
   return {
     read,
+    verifiedRead: (termId, targetWeek, bind = false) => exclusive(user, async () => {
+      await check();
+      const cache = await cacheRead(user);
+      const queue = await commandsRead(user);
+      const fallback = (state: Exclude<VerifiedRead['state'], 'verified'>): VerifiedRead => {
+        const pendingCount = cache.pending.length + queue.pending.length;
+        syncStatus(state === 'unavailable' || state === 'oversize' ? 'failed' : state, pendingCount);
+        return { state, projection: cache.initialized ? materialize(projected(cache)) : null, pendingCount };
+      };
+      try {
+        if (cache.pending.length) await synchronize(user, cache, false);
+        if (queue.pending.length) await synchronizeCommands(user, queue, cache);
+      } catch {
+        await check();
+        return fallback(navigator.onLine ? 'failed' : 'offline');
+      }
+      await check();
+      if (cache.conflict || queue.conflict) return fallback('conflict');
+      if (cache.pending.length || queue.pending.length) return fallback(navigator.onLine ? 'pending' : 'offline');
+      const { data, error, status } = await client().rpc('desk_dot_read', { term_id: termId, target_week: targetWeek, bind });
+      await check();
+      if (status === 404 || error?.code === 'PGRST202' || data?.protocol === 1) return fallback('unavailable');
+      if (error || data?.protocol !== 2) return fallback(navigator.onLine ? 'failed' : 'offline');
+      if (data.tooLarge) return { state: 'oversize', projection: null, pendingCount: 0,
+        history: typeof data.termId === 'string' && Number.isSafeInteger(data.upper)
+          ? { termId: data.termId, upper: data.upper } : undefined };
+      syncStatus('synced');
+      return { state: 'verified', observation: data, pendingCount: 0 };
+    }),
     update: async (change, at) => (await mutate(change, at)).data,
     updateWithOutcome: (change, onLocalCommit, prep) => mutate(change, undefined, [], onLocalCommit, prep),
     merge: async (expected, approved, tombstones, rolling) => (await mutate(state => {

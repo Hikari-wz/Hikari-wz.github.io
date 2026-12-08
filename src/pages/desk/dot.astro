@@ -1,0 +1,59 @@
+---
+import Site from '@/layouts/Site.astro';
+import '@/styles/workbench.css';
+const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
+---
+<Site title="Dot Workspace" description="集中读取学习状态与滚动备考规划上下文。" viewportFit>
+  <div class="workbench dot-workspace" id="desk-dot">
+    <header class="study-header">
+      <div>
+        <a class="study-breadcrumb" href="/desk/">← Desk</a>
+        <h1>Dot Workspace</h1>
+        <p>集中读取学习状态、制定滚动备考计划并管理计划调整。</p>
+      </div>
+    </header>
+    <div data-content>
+      <section class="study-card">
+        <h2>学习快照</h2>
+        {cloudMode ? <>
+          <p role="status" aria-live="polite" data-dot-status>正在读取学习快照…</p>
+          <form class="study-form dot-controls" data-dot-controls hidden>
+            <label class="study-field">学期<select name="term"></select></label>
+            <label class="study-field">目标周（周一）<input name="target" type="date" /></label>
+            <button class="study-action" type="submit" data-action="refresh">刷新快照</button>
+            <button class="study-action primary" type="button" data-action="bind">开始规划</button>
+          </form>
+          <button class="study-action" type="button" data-action="retry" hidden>重试读取</button>
+          <div data-dot-binding aria-live="polite"></div>
+          <div data-dot-summary></div>
+          <div class="dot-export" data-dot-export hidden>
+            <label class="study-field">快照 JSON<textarea readonly rows="6" data-dot-json></textarea></label>
+            <div class="study-actions">
+              <button class="study-action" type="button" data-action="copy">复制 JSON</button>
+              <button class="study-action" type="button" data-action="download">下载 JSON</button>
+            </div>
+          </div>
+        </> : <p>Dot Workspace 需要云端模式。请使用已配置云端数据的工作台。</p>}
+      </section>
+      <section class="study-card"><h2>计划调整</h2><p>提案、审核和执行将在后续阶段开放。</p></section>
+      <section class="study-card"><h2>操作历史</h2><p>提案审核与执行记录将在后续阶段开放。</p></section>
+    </div>
+  </div>
+</Site>
+<script>
+  import '@/features/dot/app.ts';
+</script>
+<style>
+  .dot-workspace [data-content] { display: grid; gap: 1rem; }
+  [hidden] { display: none !important; }
+  .dot-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
+  .dot-controls label { min-width: 10rem; }
+  .dot-export { margin-top: 1.2rem; }
+  [data-dot-summary] :global(.dot-table) { overflow: auto; margin-block: .75rem; }
+  [data-dot-summary] :global(table) { border-collapse: collapse; width: 100%; text-align: start; }
+  [data-dot-summary] :global(th), [data-dot-summary] :global(td) {
+    border-bottom: 1px solid var(--rule); padding: .5rem .75rem .5rem .15rem; text-align: start; vertical-align: top;
+  }
+  [data-dot-summary] :global(details) { margin-block: .9rem; }
+  [data-dot-summary] :global(p), [data-dot-summary] :global(td), [data-dot-binding] { overflow-wrap: anywhere; }
+</style>
