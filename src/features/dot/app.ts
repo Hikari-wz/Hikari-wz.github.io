@@ -1,3 +1,4 @@
+import { planningFile } from './handoff.ts';
 import { proposalPanel } from './proposal-panel.ts';
 import { cloudEnabled, client, owner } from '../desk/client.ts';
 import { DotBindingLimitError, openCloudRepository, type VerifiedRead } from '../desk/repository.ts';
@@ -59,6 +60,8 @@ async function mount(root: HTMLElement) {
   const retry = root.querySelector<HTMLButtonElement>('[data-action=retry]')!;
   const exports = root.querySelector<HTMLElement>('[data-dot-export]')!;
   const textarea = root.querySelector<HTMLTextAreaElement>('[data-dot-json]')!;
+  const handoff = root.querySelector<HTMLButtonElement>('[data-action=handoff]')!;
+  const info = root.querySelector<HTMLElement>('[data-handoff-info]')!;
   const urls = new Set<string>();
   let account = '';
   let ended = false;
@@ -122,6 +125,10 @@ async function mount(root: HTMLElement) {
   }
   function showExports() {
     const source = showOriginal ? bound : current;
+    handoff.hidden = !source || source !== bound || current?.sync.state !== 'verified';
+    info.textContent = handoff.hidden ? '' :
+      '原基线 · ' + source!.prep.tasks.length + ' 项任务 · ' + source!.academic.schedule.length +
+      ' 项日程。规划包含完整快照和提案模板，备注可能含私人信息。';
     textarea.value = source ? dotJson(source) : '';
     exports.hidden = !source;
     if (source) textarea.parentElement!.firstChild!.textContent = source.revision.snapshotId ? '原规划基线 JSON' : '当前快照 JSON';
@@ -159,7 +166,7 @@ async function mount(root: HTMLElement) {
     }
     const studyRows = study.weeks.map(week => [week.week, week.phase, week.available, week.reserve, week.allocatable,
       week.targets?.join(' / ') ?? null, week.actual.join(' / '), week.remainingAvailable, week.schoolRemaining]);
-    host.append(element('h3', '学习投入与预算'), element('p', '时间以分钟计。三轨顺序为校内、自主、项目。'),
+    host.append(element('h3', '学习投入与预算'), element('p', '时间以分钟计。三轨顺序为校内、自主、项目。宽表可左右滚动。'),
       table(['周次','学习阶段','可用','预留','可分配','三轨目标','三轨实际','剩余可用','校内剩余'], studyRows, '每周学习预算'));
     host.append(details('课程投入与权重', table(['周次','课程','实际分钟','实际占比','目标权重','投入差（分钟）'],
       study.weeks.flatMap(week => week.subjects.filter(item => names.has(item.subjectId) || item.minutes > 0)
@@ -293,6 +300,7 @@ async function mount(root: HTMLElement) {
     }
     if (start && (binding || failedBinding) && !window.confirm('开始新规划并替换此标签页的绑定？已下载的旧快照仍引用原 ID。')) return;
     busy = true;
+    handoff.disabled = true;
     panel?.access(undefined);
     refreshButton.disabled = bindButton.disabled = retry.disabled = true;
     status.textContent = '正在核对云端数据…';
@@ -349,11 +357,22 @@ async function mount(root: HTMLElement) {
       showExports();
     } finally {
       busy = false;
+      handoff.disabled = false;
       refreshButton.disabled = retry.disabled = false;
       bindButton.disabled = current?.sync.state !== 'verified' || !current.termId;
       host.removeAttribute('aria-busy');
     }
   }
+  handoff.onclick = () => {
+    if (ended || busy || handoff.hidden || !bound || !binding) return;
+    if (Date.parse(binding.expiresAt) <= Date.now()) {
+      info.textContent = '按设备时间，原基线已过期。请刷新核对后开始新规划。';
+      return;
+    }
+    const json = planningFile(bound);
+    download('dot-plan-' + bound.targetWeek + '-' + binding.snapshotId.slice(0,8), json);
+    info.textContent = '已生成 ' + new Blob([json]).size.toLocaleString() + ' 字节的原基线规划包。分享前请核对私人信息。';
+  };
   form.onsubmit = event => { event.preventDefault(); void refresh(); };
   bindButton.onclick = () => void refresh(true);
   retry.onclick = () => void refresh();

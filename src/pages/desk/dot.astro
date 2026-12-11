@@ -9,7 +9,7 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
       <div>
         <a class="study-breadcrumb" href="/desk/">← Desk</a>
         <h1>Dot Workspace</h1>
-        <p>集中读取学习状态、制定滚动备考计划并管理计划调整。</p>
+        <p>核对学习进度，安排下周备考。由你决定是否执行每一批调整。</p>
         <p><a class="quiet-link" href="https://github.com/Hikari-wz/Hikari-wz.github.io/blob/main/docs/DOT_WORKFLOW.md" target="_blank" rel="noopener noreferrer" data-dot-help>查看 Dot 操作手册与审核指南（新标签页）</a></p>
       </div>
     </header>
@@ -26,6 +26,13 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
           </form>
           <button class="study-action" type="button" data-action="retry" hidden>重试读取</button>
           <div data-dot-binding aria-live="polite"></div>
+          <p>选定学期和目标周后点「开始规划」。检查快照中的个人信息，再将规划包交给 Dot。收到提案后，导入文件核对差异。</p>
+          <div class="study-actions">
+            <button class="study-action" type="button" data-action="handoff" hidden>下载 Dot 规划包</button>
+            <a href="#dot-plan">导入提案</a>
+            <a href="#dot-review">审核与撤销</a>
+          </div>
+          <p data-handoff-info></p>
           <div data-dot-summary></div>
           <div class="dot-export" data-dot-export hidden>
             <label class="study-field">快照 JSON<textarea readonly rows="6" wrap="off" data-dot-json></textarea></label>
@@ -36,7 +43,7 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
           </div>
         </> : <p>Dot Workspace 需要云端模式。请使用已配置云端数据的工作台。</p>}
       </section>
-      <section class="study-card" data-dot-plan>
+      <section class="study-card" id="dot-plan" data-dot-plan>
         <h2>计划调整</h2>
         <p data-plan-state>读取已确认的云端快照后可查看计划调整。</p>
         <fieldset data-plan-controls hidden>
@@ -48,8 +55,8 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
           <div data-proposal-preview></div>
         </fieldset>
       </section>
-      <section class="study-card" data-dot-proposals>
-        <h2>操作历史</h2>
+      <section class="study-card" id="dot-review" data-dot-proposals>
+        <h2>提案审核与操作历史</h2>
         <p role="status" data-delivery-state></p>
         <button class="study-action" data-action="recover-dot" hidden>查询并重试原命令</button>
         <button class="study-action" data-action="list-proposals" hidden>读取云端提案</button>
@@ -73,6 +80,11 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
   [data-dot-summary] :global(th), [data-dot-summary] :global(td) {
     border-bottom: 1px solid var(--rule); padding: .5rem .75rem .5rem .15rem; text-align: start; vertical-align: top;
   }
+  [data-dot-summary] :global(th) { white-space: nowrap; }
+  [data-dot-summary] :global(td:first-child) { min-width: 7.5rem; }
+  [data-dot-summary] :global(td) { min-width: 5rem; }
+  [data-dot-summary] :global(.dot-table) { max-width: 100%; }
+  [data-dot-summary] :global(.dot-table:focus-visible) { outline: 2px solid currentColor; }
   [data-dot-summary] :global(details) { margin-block: .9rem; }
   [data-dot-summary] :global(p), [data-dot-summary] :global(td), [data-dot-binding] { overflow-wrap: anywhere; }
   [data-plan-controls] { border: 0; padding: 0; min-width: 0; }

@@ -88,6 +88,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const unbound = await json(first);
     assert.equal(unbound.revision.snapshotId,null);
     assert.equal(unbound.schemaVersion,1);
+    assert.equal(await button(first,'handoff').isVisible(),false);
     assert.equal(unbound.sync.state,'verified');
     assert.equal(unbound.sync.confirmedAt,unbound.generatedAt);
     await button(first,'bind').focus();
@@ -95,6 +96,12 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await first.locator('[data-dot-binding]').filter({hasText:'原规划基线'}).waitFor();
     const original = await json(first);
     assert.ok(original.revision.snapshotId);
+    const fileDownload = first.waitForEvent('download');
+    await button(first,'handoff').click();
+    const bundle = JSON.parse(await readFile(await (await fileDownload).path(),'utf8'));
+    assert.deepEqual(bundle.snapshot,original);
+    assert.equal(bundle.manifest.tasks,original.prep.tasks.length);
+    assert.equal(bundle.proposalTemplate.snapshotId,original.revision.snapshotId);
     const task = original.prep.tasks.find(item => original.prep.currentTaskIds.includes(item.id));
     assert.ok(task);
     assert.match(await first.locator(`[data-task-id="${task.id}"]:visible`).first().innerText(),new RegExp(task.title.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
@@ -172,8 +179,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await login(second,'a@example.test',dotRoute,false);
     await ready(second);
 
-    const proposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:original.revision.snapshotId,
-      termId:original.termId,targetWeek:original.targetWeek,summary:'合成跨设备审核',
+    const proposal = {...bundle.proposalTemplate,summary:'合成跨设备审核',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'合成审核后标题'},reason:'合成练习'}]};
     const input = first.locator('[data-proposal-input]');
     await button(first,'proposal-template').click();
@@ -363,6 +369,12 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
         await page.getByLabel('主题偏好').selectOption(theme);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
           `Horizontal overflow at ${name} (${viewport.width}px) in ${theme} theme`);
+        if (viewport.width === 320) {
+          const budget = page.getByRole('region',{name:'每周学习预算'});
+          assert.ok(await budget.evaluate(el => el.scrollWidth > el.clientWidth));
+          const date = budget.locator('tbody td').first();
+          assert.ok(await date.evaluate(el => el.clientWidth >= 110), 'Week dates should not wrap digit by digit');
+        }
         if (artifactDir && (theme !== 'system' || name === 'mobile-320')) {
           await page.screenshot({path:join(artifactDir,`dot-${name}-${theme}.jpg`),fullPage:true,quality:80});
         }
