@@ -139,3 +139,19 @@ test('warnings use completed planned days, sample size and a genuine remaining b
   data.sessions.push(session('s5', shiftDay(week, 5), 'self-0', 400));
   assert.match(guidance(data, saturday, 'normal', plan).next, /自由安排/);
 });
+
+test('future imported minutes remain editable but enter statistics only on their civil day', async () => {
+  const {recordsView, reviewView} = await import('../src/features/study/views.ts');
+  const data = emptyData();
+  data.sessions = [session('today',week,'school-0',20),session('tomorrow',shiftDay(week,1),'school-0',45)];
+  const filter = {week,track:'',subject:'',page:0};
+  for (const now of [noon, {...noon,day:shiftDay(week,1)}]) {
+    const html = recordsView(data,now,filter);
+    assert.match(html,/tomorrow/);
+    const stats = html.split('id="study-statistics"')[1];
+    for (const view of [stats,reviewView(data,now,week)]) {
+      assert.match(view, now === noon ? /20 分/ : /1 小时 5 分/);
+      if (now === noon) assert.doesNotMatch(view,/1 小时 5 分/);
+    }
+  }
+});

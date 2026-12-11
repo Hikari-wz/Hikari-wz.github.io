@@ -189,9 +189,14 @@ export async function fenceLegacy() {
   if (!installed || installed >= 3) return;
   await new Promise<void>((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard', 3);
-    request.onupgradeneeded = () => { /* No store or record is altered. */ };
+    // blocked does not cancel an IndexedDB version change. Do not upgrade after reporting failure.
+    let cancelled = false;
+    request.onupgradeneeded = () => { if (cancelled) request.transaction!.abort(); };
     request.onsuccess = () => { request.result.close(); resolve(); };
     request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
+    request.onblocked = () => {
+      cancelled = true;
+      reject(new Error('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
+    };
   });
 }

@@ -302,6 +302,30 @@ try {
     await boundaryContext.close();
   }
   console.log('Account settings timezone changes the current Monday week on both sides of the boundary and restores cleanly.');
+  // Failed fence must not upgrade later when the old client finally closes.
+  const blockedContext = await browser.newContext({baseURL:base});
+  const older = await blockedContext.newPage();
+  await older.goto('/desk/');
+  await older.evaluate(() => new Promise((resolve,reject) => {
+    const req = indexedDB.open('hikari-study-dashboard',2);
+    req.onupgradeneeded = () => req.result.createObjectStore('state');
+    req.onsuccess = () => { window.oldClient = req.result; resolve(); };
+    req.onerror = () => reject(req.error);
+  }));
+  const blockedPage = await blockedContext.newPage();
+  await login(blockedPage,'a@example.test','/desk/data/',false);
+  await blockedPage.locator('[data-message]').filter({hasText:'请关闭旧版'}).waitFor();
+  assert.equal(await older.evaluate(() => new Promise((resolve,reject) => {
+    window.oldClient.close();
+    const req = indexedDB.open('hikari-study-dashboard');
+    req.onsuccess = () => { resolve(req.result.version); req.result.close(); };
+    req.onerror = () => reject(req.error);
+  })),2);
+  await blockedPage.reload();
+  await blockedPage.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
+  assert.equal(await older.evaluate(async () => (await indexedDB.databases()).find(db => db.name === 'hikari-study-dashboard').version),3);
+  await blockedContext.close();
+  console.log('Blocked v2 fence aborts until explicit retry.');
   const originalLegacy={format:'hikari-study-dashboard',version:2,data:academic().data};
   await a.evaluate(value=>new Promise((resolve,reject)=>{
     const request=indexedDB.open('hikari-study-dashboard',2);
@@ -385,6 +409,17 @@ try {
   // Export outbox before discarding; migration can ingest it without sending raw stale RPCs.
   await a.goto('/desk/data/');await a.locator('[data-sync]').filter({hasText:'存在冲突'}).waitFor();
   await a.getByText('处理被阻止的待同步操作',{exact:true}).click();
+  // Simulate the serialized file just over the import limit without allocating 64 MiB.
+  await a.evaluate(() => {
+    window.originalBlob = Blob;
+    window.Blob = class extends Blob { get size() { return 64 * 1024 * 1024 + 1; } };
+  });
+  const tooLarge = a.waitForEvent('download');
+  await a.locator('[data-discard]').click();
+  await tooLarge;
+  await a.locator('[data-message]').filter({hasText:'已保留本机队列'}).waitFor();
+  await a.locator('[data-sync]').filter({hasText:'存在冲突'}).waitFor();
+  await a.evaluate(() => { window.Blob = window.originalBlob; });
   const outboxDownload=a.waitForEvent('download');await a.getByRole('button',{name:'导出并放弃待同步修改'}).click();
   const outbox=await outboxDownload;assert.match(outbox.suggestedFilename(),/outbox/);
   await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();

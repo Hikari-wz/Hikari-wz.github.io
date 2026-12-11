@@ -24,6 +24,7 @@ function download(value: unknown, label: string) {
   const link = document.createElement('a'); link.href = url;
   link.download = 'hikari-' + label + '-' + new Date().toISOString().slice(0, 10) + '.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  return blob.size;
 }
 async function digest(value: unknown) {
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value))))]
@@ -295,15 +296,17 @@ if (!cloudEnabled) {
       await owner(); const { data, error } = await client().rpc('desk_snapshot'); if (error) throw error;
       materialize(data as Entity[]);
       const v2 = await repository.prepProtocol() === 2;
-      download({ format: 'hikari-desk-cloud', version: 1, schema: v2 ? 2 : 1, exportedAt: new Date().toISOString(),
+      const bytes = download({ format: 'hikari-desk-cloud', version: 1, schema: v2 ? 2 : 1, exportedAt: new Date().toISOString(),
         ...(v2 ? { businessRows: data } : { rows: data }), sha256: await digest(data) }, 'cloud-backup');
-      setMessage('完整云端备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。');
+      if (bytes > backupLimit) throw new Error('已生成云端快照，但超过 64 MiB，无法从本页导入。请保留原数据。');
+      setMessage('云端业务备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。');
     }));
     const outbox = async () => {
       const backup = await outboxBackup();
       const { accountId, cache, commands } = backup;
-      download({ format: 'hikari-desk-outbox', version: commands.pending.length ? 2 : 1, exportedAt: new Date().toISOString(),
+      const bytes = download({ format: 'hikari-desk-outbox', version: commands.pending.length ? 2 : 1, exportedAt: new Date().toISOString(),
         cache, ...(commands.pending.length ? { accountId, commands: { pending: commands.pending } } : {}) }, 'outbox');
+      if (bytes > backupLimit) throw new Error('已生成队列备份，但超过 64 MiB，无法从本页导入。已保留本机队列，请勿清理浏览器数据。');
       return backup;
     };
     outboxBtn.addEventListener('click', () => void run(async () => {
