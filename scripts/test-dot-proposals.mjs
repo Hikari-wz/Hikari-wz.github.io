@@ -1,3 +1,4 @@
+import { needsPrivateReview } from '../src/features/dot/proposal.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
@@ -1109,6 +1110,7 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
     assert.equal(postApplyTasks.find(t => t.id === 'Task-Mixed-Case').notes, urlNotes);
     // Proposal detail readback remains redacted!
     const pg4Detail = await detailRpc(pg4Pid);
+    assert.equal(needsPrivateReview(pg4Detail.request, pg4Detail.preview), true);
     assert.equal(pg4Detail.effects.tasks.find(t => t.id === lowerNewId).after.notes, '复习讲义见 [链接或凭据已省略] 含原链接');
 
     // Undo PG-4b cleanly restores legacyUpperUuid, Task-Mixed-Case, merge-src, and voids lowerNewId.

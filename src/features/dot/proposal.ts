@@ -1428,3 +1428,16 @@ export function simulateDotProposal(
     },
   };
 }
+
+// Match the requested keys even when two different URLs redact to identical text.
+export function needsPrivateReview(request: CanonicalProposal, preview: ProposalPreview) {
+  if (!request?.operations || preview.items.length !== request.operations.length) return true;
+  return preview.items.some(item => {
+    const op = request.operations[item.index];
+    if (!op || op.action !== item.action) return true;
+    if (op.action !== 'edit' && op.action !== 'create') return false;
+    const fields = op.action === 'edit' ? op.fields : op;
+    return (['title', 'notes'] as const).some(key => Object.hasOwn(fields, key) &&
+      [...item.before, ...item.after].some(task => task[key]?.includes('[链接或凭据已省略]')));
+  });
+}

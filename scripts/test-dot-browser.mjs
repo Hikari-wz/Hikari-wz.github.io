@@ -210,6 +210,9 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
       await mkdir(artifactDir,{recursive:true});
       await second.locator('[data-proposal-detail]').screenshot({path:join(artifactDir,'dot-pending-review.png')});
     }
+    const review = second.locator('[data-proposal-detail]');
+    assert.match(await review.innerText(), /新标题 · 合成审核后标题/);
+    assert.match(await review.innerText(), /原规划快照的负荷/);
     const sent = [];
     second.on('request',req => {
       if(req.url().endsWith('/desk_dot_command')) sent.push(req.postDataJSON().operation_id);
@@ -271,6 +274,13 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await first.locator('[data-proposal-detail]').filter({hasText:'合成含链接备注提案'}).waitFor();
     await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
     assert.doesNotMatch(await first.locator('[data-proposal-detail]').innerHTML(), /example\.test\/calc-notes-ch3|example\.test\/ref/);
+
+    await button(second,'list-proposals').click();
+    await second.getByRole('button',{name:'待审核 · 合成含链接备注提案',exact:true}).click();
+    await review.filter({hasText:'无法核对原文'}).waitFor();
+    assert.equal(await button(second,'apply-proposal').count(),0);
+    assert.equal(await button(second,'reject-proposal').isVisible(),true);
+    assert.doesNotMatch(await review.innerHTML(), /example\.test/);
 
     const rejectProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
