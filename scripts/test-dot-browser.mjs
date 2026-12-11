@@ -96,6 +96,11 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await first.locator('[data-dot-binding]').filter({hasText:'原规划基线'}).waitFor();
     const original = await json(first);
     assert.ok(original.revision.snapshotId);
+    const target = first.locator('[data-dot-controls] input[name=target]');
+    await target.fill('');
+    assert.equal(await button(first,'handoff').isEnabled(),false);
+    await target.fill(original.targetWeek);
+    assert.equal(await button(first,'handoff').isEnabled(),true);
     const fileDownload = first.waitForEvent('download');
     await button(first,'handoff').click();
     const bundle = JSON.parse(await readFile(await (await fileDownload).path(),'utf8'));

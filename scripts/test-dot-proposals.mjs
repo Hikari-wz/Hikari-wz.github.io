@@ -1,4 +1,3 @@
-import { needsPrivateReview } from '../src/features/dot/proposal.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
@@ -6,6 +5,7 @@ import { academic, plan, record } from './fixtures/academic.mjs';
 import { calculateBudget } from '../src/features/study/planning.ts';
 import {
   DOT_PROPOSAL_MAX_BYTES,
+  needsPrivateReview,
   parseStrictProposalJson,
   simulateDotProposal,
   validateProposalEnvelope,
@@ -1125,4 +1125,15 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
   } finally {
     await fixture.db.close();
   }
+});
+
+test('obscured notes require private review only if the proposal writes them', () => {
+  const hidden = '[链接或凭据已省略]';
+  const check = (fields, notes) => needsPrivateReview(
+    {operations:[{action:'edit',fields}]},
+    {items:[{index:0,action:'edit',before:[{notes:hidden}],after:[{notes}]}]},
+  );
+  assert.equal(check({estimateMinutes:20},hidden),false);
+  assert.equal(check({notes:'替换'},'替换'),true);
+  assert.equal(check({notes:hidden},hidden),true);
 });

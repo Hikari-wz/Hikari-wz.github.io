@@ -27,7 +27,9 @@ function showPreview(preview: ProposalPreview, recorded?: Record<string, number>
     const originals = new Map(item.before.map(task => [task.id, task]));
     for (const task of item.after) {
       const old = originals.get(task.id);
-      row.append(el('bdi', old?.title ?? task.title));
+      const heading = el('p');
+      heading.append(el('bdi', old?.title ?? task.title), el('small', ' · ' + task.week + ' · ' + task.id));
+      row.append(heading);
       if (old && old.title !== task.title) row.append(el('p', '新标题 · ' + task.title));
       if ((old?.notes ?? '') !== (task.notes ?? '')) {
         row.append(el('p', '原备注 · ' + (old?.notes || '无')), el('p', '新备注 · ' + (task.notes || '无')));
@@ -36,7 +38,7 @@ function showPreview(preview: ProposalPreview, recorded?: Record<string, number>
         const minutes = (n?: number) => n == null ? '未估' : n + ' 分钟';
         row.append(el('p', '估时 · ' + (old ? minutes(old.estimateMinutes) + ' → ' : '') + minutes(task.estimateMinutes)));
       }
-      if (!old) row.append(el('p', '安排周 · ' + task.week));
+
       if (old && old.position !== task.position) row.append(el('p', '排序值 · ' + old.position + ' → ' + task.position));
     }
     if (item.action === 'merge') row.append(el('p', '并入 ' + item.targetTaskId + '，来源退出待办，备注和估时不会自动合并。'));

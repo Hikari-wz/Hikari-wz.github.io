@@ -123,12 +123,24 @@ async function mount(root: HTMLElement) {
     } else if (failedBinding) bindingHost.append(element('p', '无法验证原规划基线。请使用原始文件核对，或显式开始新规划。'));
     bindButton.textContent = binding || failedBinding ? '开始新规划' : '开始规划';
   }
-  function showExports() {
+  function updateHandoff() {
     const source = showOriginal ? bound : current;
     handoff.hidden = !source || source !== bound || current?.sync.state !== 'verified';
-    info.textContent = handoff.hidden ? '' :
-      '原基线 · ' + source!.prep.tasks.length + ' 项任务 · ' + source!.academic.schedule.length +
-      ' 项日程。规划包含完整快照和提案模板，备注可能含私人信息。';
+    if (!source || handoff.hidden) {
+      info.textContent = '';
+      return;
+    }
+    const matches = source.termId === terms.value && source.targetWeek === target.value;
+    handoff.disabled = busy || !matches;
+    info.textContent = matches
+      ? '原基线 · ' + source.targetWeek + ' · ' + source.prep.tasks.length + ' 项任务 · ' +
+        source.academic.schedule.length + ' 项日程。规划包包含完整快照和提案模板，备注可能含私人信息。'
+      : '所选学期或目标周与原基线不同。请开始新规划，或恢复原选择后下载。';
+  }
+  form.addEventListener('input', updateHandoff);
+  function showExports() {
+    const source = showOriginal ? bound : current;
+    updateHandoff();
     textarea.value = source ? dotJson(source) : '';
     exports.hidden = !source;
     if (source) textarea.parentElement!.firstChild!.textContent = source.revision.snapshotId ? '原规划基线 JSON' : '当前快照 JSON';
@@ -357,14 +369,15 @@ async function mount(root: HTMLElement) {
       showExports();
     } finally {
       busy = false;
-      handoff.disabled = false;
+      updateHandoff();
       refreshButton.disabled = retry.disabled = false;
       bindButton.disabled = current?.sync.state !== 'verified' || !current.termId;
       host.removeAttribute('aria-busy');
     }
   }
   handoff.onclick = () => {
-    if (ended || busy || handoff.hidden || !bound || !binding) return;
+    updateHandoff();
+    if (ended || busy || handoff.hidden || handoff.disabled || !bound || !binding) return;
     if (Date.parse(binding.expiresAt) <= Date.now()) {
       info.textContent = '按设备时间，原基线已过期。请刷新核对后开始新规划。';
       return;
