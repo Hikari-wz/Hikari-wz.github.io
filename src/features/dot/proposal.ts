@@ -1443,15 +1443,22 @@ export function needsPrivateReview(request: CanonicalProposal, preview: Proposal
   return preview.items.some((item, index) => {
     const op = request.operations[index];
     if (!op || item?.index !== index || op.action !== item.action ||
+        !['create','edit','merge','archive','reschedule','reorder'].includes(op.action) ||
+        !Array.isArray(item.before) || !Array.isArray(item.after) || !item.after.length ||
+        (op.action !== 'reorder' && item.after.length !== 1) ||
+        item.before.length !== (op.action === 'create' ? 0 : op.action === 'reorder' ? item.after.length : 1) ||
+        !item.before.every(isPlainObject) || !item.after.every(isPlainObject) ||
         hidden(item.reason) || op.reason !== item.reason) return true;
-    if (op.action === 'archive' || op.action === 'merge') {
-      return item.after?.length !== 1 || item.after[0]?.reason !== op.reason;
-    }
+    if (op.action === 'archive' || op.action === 'merge') return item.after[0].reason !== op.reason;
     if (op.action !== 'edit' && op.action !== 'create') return false;
     const fields = op.action === 'edit' ? op.fields : op;
-    if (!fields || item.after?.length !== 1 || (op.action === 'edit' && item.before?.length !== 1)) return true;
-    return (['title', 'notes'] as const).some(key => Object.hasOwn(fields, key) &&
-      (hidden(fields[key]) || fields[key] !== item.after[0]?.[key] ||
-        (op.action === 'edit' && hidden(item.before[0]?.[key]))));
+    if (!isPlainObject(fields) || !Object.keys(fields).length) return true;
+    return (['title', 'notes'] as const).some(key => {
+      if (!Object.hasOwn(fields,key)) {
+        return op.action === 'create' && (key === 'title' || item.after[0].notes !== '');
+      }
+      return hidden(fields[key]) || fields[key] !== item.after[0][key] ||
+        (op.action === 'edit' && hidden(item.before[0][key]));
+    });
   });
 }

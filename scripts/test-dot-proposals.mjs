@@ -1181,9 +1181,12 @@ test('review requires a matching visible summary, ordered actions, reasons and w
     const fields = {[key]:hidden};
     assert.equal(check({action:'edit',fields:{[key]:'新值'}},{before:[fields],after:[{[key]:'新值'}]}),true);
     assert.equal(check({action:'edit',fields},{after:[fields]}),true);
-    assert.equal(check({action:'create',...fields},{before:[],after:[fields]}),true);
-    assert.equal(check({action:'create',[key]:'可见'},{before:[],after:[{[key]:'可见'}]}),false);
+    const task = {title:'标题',notes:'备注'};
+    const obscured = {...task,...fields};
+    assert.equal(check({action:'create',...obscured},{before:[],after:[obscured]}),true);
+    assert.equal(check({action:'create',...task},{before:[],after:[task]}),false);
   }
+  assert.equal(check({action:'create',title:'标题'},{before:[],after:[{title:'标题',notes:''}]}),false);
   for (const action of ['archive','merge']) {
     assert.equal(check({action,reason:hidden},{reason:hidden,after:[{reason:hidden}]}),true);
     assert.equal(check({action},{after:[{reason:hidden}]}),true);
