@@ -164,10 +164,25 @@ export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<str
 export async function legacyRaw(): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard');
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new Error('打开旧库超时，请关闭旧版窗口及正在升级的标签页后重试导出。'));
+    }, 4000);
     request.onupgradeneeded = () => request.transaction!.abort();
-    request.onerror = () => reject(new Error('当前浏览器没有可读取的旧数据。'));
+    request.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error('当前浏览器没有可读取的旧数据。'));
+    };
     request.onsuccess = () => {
+      clearTimeout(timer);
       const db = request.result;
+      if (expired) { db.close(); return; }
+      if (!db.objectStoreNames.contains('state')) {
+        db.close();
+        reject(new Error('旧库缺少可读取的数据表，请保留原数据。'));
+        return;
+      }
       const tx = db.transaction('state', 'readonly');
       const read = tx.objectStore('state').getAll();
       const keys = tx.objectStore('state').getAllKeys();

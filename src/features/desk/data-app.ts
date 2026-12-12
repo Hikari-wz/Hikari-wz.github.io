@@ -22,7 +22,7 @@ function download(value: unknown, label: string) {
   const blob = new Blob([JSON.stringify(value)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a'); link.href = url;
-  link.download = 'hikari-' + label + '-' + new Date().toISOString().slice(0, 10) + '.json'; link.click();
+  link.download = 'hikari-' + label + '-' + new Date().toISOString().slice(0, 10) + (label === 'outbox' ? '-' + crypto.randomUUID() : '') + '.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
   return blob.size;
 }
