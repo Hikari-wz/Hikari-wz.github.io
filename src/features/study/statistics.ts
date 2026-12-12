@@ -28,6 +28,7 @@ export const percent = (part: number, total: number) => total > 0 ? Math.round(p
 export function remainingAvailable(plan: WeeklyPlan, sessions: Session[], time: LocalTime) {
   return daysOf(plan.week).reduce((total, day, index) => {
     if (day < time.day) return total;
+    if (day > time.day) return total + plan.minutes[index];
     const spent = sessions.filter(session => session.day === day).reduce((sum, session) => sum + session.minutes, 0);
     return total + Math.max(0, plan.minutes[index] - spent);
   }, 0);

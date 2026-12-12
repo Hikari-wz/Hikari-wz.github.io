@@ -7,7 +7,7 @@ import {
 } from '../prep/model.ts';
 import { targetsOf } from '../study/statistics.ts';
 import { localClock, monday, shiftDay, startOfDay, validDay } from '../study/time.ts';
-import { snapshotText } from './snapshot.ts';
+import { DOT_REDACTION, snapshotText } from './snapshot.ts';
 
 export const DOT_PROPOSAL_MAX_BYTES = 256 * 1024;
 export const DOT_PROPOSAL_MAX_OPERATIONS = 100;
@@ -408,6 +408,10 @@ export function validateProposalEnvelope(raw: string):
   const root = parsed.value;
   if (!isPlainObject(root)) {
     return { ok: false, byteLength: parsed.byteLength, issues: [{ path: '$', message: '提案顶层必须是 JSON 对象。' }] };
+  }
+  if (root.format === 'hikari-dot-planning') {
+    push('$.format','这是规划包，请仅导入填写好的提案 JSON，不要导入整个规划包。');
+    return {ok:false, byteLength:parsed.byteLength, issues};
   }
   for (const key of Object.keys(root)) {
     if (!(envelopeFields as readonly string[]).includes(key)) {
@@ -1427,4 +1431,34 @@ export function simulateDotProposal(
       unknowns,
     },
   };
+}
+
+// Only changed task fields need review; untouched private notes must survive moves.
+export function needsPrivateReview(request: CanonicalProposal, preview: ProposalPreview) {
+  const hidden = (value: string | undefined) => typeof value !== 'string' ||
+    value.includes(DOT_REDACTION) || snapshotText(value) !== value;
+  if (!Array.isArray(request?.operations) || !Array.isArray(preview?.items) ||
+      !request.operations.length || preview.items.length !== request.operations.length ||
+      hidden(preview.summary) || request.summary !== preview.summary) return true;
+  return preview.items.some((item, index) => {
+    const op = request.operations[index];
+    if (!op || item?.index !== index || op.action !== item.action ||
+        !['create','edit','merge','archive','reschedule','reorder'].includes(op.action) ||
+        !Array.isArray(item.before) || !Array.isArray(item.after) || !item.after.length ||
+        (op.action !== 'reorder' && item.after.length !== 1) ||
+        item.before.length !== (op.action === 'create' ? 0 : op.action === 'reorder' ? item.after.length : 1) ||
+        !item.before.every(isPlainObject) || !item.after.every(isPlainObject) ||
+        hidden(item.reason) || op.reason !== item.reason) return true;
+    if (op.action === 'archive' || op.action === 'merge') return item.after[0].reason !== op.reason;
+    if (op.action !== 'edit' && op.action !== 'create') return false;
+    const fields = op.action === 'edit' ? op.fields : op;
+    if (!isPlainObject(fields) || !Object.keys(fields).length) return true;
+    return (['title', 'notes'] as const).some(key => {
+      if (!Object.hasOwn(fields,key)) {
+        return op.action === 'create' && (key === 'title' || item.after[0].notes !== '');
+      }
+      return hidden(fields[key]) || fields[key] !== item.after[0][key] ||
+        (op.action === 'edit' && hidden(item.before[0][key]));
+    });
+  });
 }

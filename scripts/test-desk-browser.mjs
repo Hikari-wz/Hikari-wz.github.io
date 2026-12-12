@@ -302,6 +302,64 @@ try {
     await boundaryContext.close();
   }
   console.log('Account settings timezone changes the current Monday week on both sides of the boundary and restores cleanly.');
+  // Failed fence must not upgrade later when the old client finally closes.
+  const blockedContext = await browser.newContext({baseURL:base});
+  const older = await blockedContext.newPage();
+  await older.goto('/desk/');
+  await older.evaluate(() => new Promise((resolve,reject) => {
+    const req = indexedDB.open('hikari-study-dashboard',2);
+    req.onupgradeneeded = () => req.result.createObjectStore('state');
+    req.onsuccess = () => { window.oldClient = req.result; resolve(); };
+    req.onerror = () => reject(req.error);
+  }));
+  const blockedPage = await blockedContext.newPage();
+  await login(blockedPage,'a@example.test','/desk/data/',false);
+  await blockedPage.locator('[data-message]').filter({hasText:'请关闭旧版'}).waitFor();
+  const queued = await blockedContext.newPage();
+  await queued.goto('/desk/data/');
+  await queued.locator('[data-message]').filter({hasText:'旧库检查超时'}).waitFor({timeout:12000});
+  await queued.locator('[data-sync]').filter({hasText:'旧库检查未完成'}).waitFor();
+  await queued.locator('[data-raw]').click();
+  await queued.locator('[data-raw-status]').filter({hasText:'打开旧库超时'}).waitFor({timeout:12000});
+  assert.equal(await older.evaluate(() => new Promise((resolve,reject) => {
+    window.oldClient.close();
+    const req = indexedDB.open('hikari-study-dashboard');
+    req.onsuccess = () => { resolve(req.result.version); req.result.close(); };
+    req.onerror = () => reject(req.error);
+  })),2);
+  // A competing upgrade enters the queue immediately after a successful probe.
+  const racing = await blockedContext.newPage();
+  await racing.addInitScript(() => {
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (...args) => {
+      const request = open(...args);
+      if (args[0] === 'hikari-study-dashboard' && args.length === 1) {
+        request.addEventListener('success', () => {
+          const competing = open(args[0],3);
+          competing.onupgradeneeded = () => competing.transaction.abort();
+        });
+      }
+      return request;
+    };
+  });
+  await older.evaluate(() => new Promise((resolve,reject) => {
+    const req = indexedDB.open('hikari-study-dashboard',2);
+    req.onsuccess = () => { window.oldClient = req.result; resolve(); };
+    req.onerror = () => reject(req.error);
+  }));
+  await racing.goto('/desk/data/');
+  await racing.locator('[data-message]').filter({hasText:'旧库升级等待超时'}).waitFor({timeout:12000});
+  assert.equal(await older.evaluate(() => new Promise((resolve,reject) => {
+    window.oldClient.close();
+    const req = indexedDB.open('hikari-study-dashboard');
+    req.onsuccess = () => { resolve(req.result.version); req.result.close(); };
+    req.onerror = () => reject(req.error);
+  })),2);
+  await blockedPage.reload();
+  await blockedPage.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
+  assert.equal(await older.evaluate(async () => (await indexedDB.databases()).find(db => db.name === 'hikari-study-dashboard').version),3);
+  await blockedContext.close();
+  console.log('Blocked v2 fence aborts until explicit retry.');
   const originalLegacy={format:'hikari-study-dashboard',version:2,data:academic().data};
   await a.evaluate(value=>new Promise((resolve,reject)=>{
     const request=indexedDB.open('hikari-study-dashboard',2);
@@ -385,10 +443,114 @@ try {
   // Export outbox before discarding; migration can ingest it without sending raw stale RPCs.
   await a.goto('/desk/data/');await a.locator('[data-sync]').filter({hasText:'存在冲突'}).waitFor();
   await a.getByText('处理被阻止的待同步操作',{exact:true}).click();
+  // Simulate the exact size boundary and one byte over; the downloaded bytes remain real compact JSON.
+  await a.evaluate(() => {
+    window.originalBlob = Blob;
+    window.exportBytes = 64 * 1024 * 1024;
+    window.Blob = class extends Blob { get size() { return window.exportBytes; } };
+  });
+  const exports = [['[data-outbox]','队列备份'],['[data-cloud-export]','云端快照']];
+  for (const [selector] of exports) {
+    const exported = a.waitForEvent('download');
+    await a.locator(selector).click();
+    const raw = await readFile(await (await exported).path(),'utf8');
+    assert.equal(raw,JSON.stringify(JSON.parse(raw)), 'compact backup');
+    await a.locator('[data-message]').filter({hasText:selector === '[data-outbox]' ? '已导出当前账号' : '云端业务备份已生成'}).waitFor();
+  }
+  await a.evaluate(() => { window.exportBytes++; });
+  const legacyDownload = a.waitForEvent('download');
+  await a.locator('[data-raw]').click();
+  const legacyBackup = JSON.parse(await readFile(await (await legacyDownload).path(),'utf8'));
+  assert.deepEqual(legacyBackup.entries.find(entry => entry.key === 'current').value,originalLegacy);
+  await a.locator('[data-raw-status]').filter({hasText:'超过 64 MiB'}).waitFor();
+  for (const [selector,label] of exports) {
+    const exported = a.waitForEvent('download');
+    await a.locator(selector).click();
+    await exported;
+    const msg = a.locator('[data-message]').filter({hasText:'已生成'+label+'。注意'});
+    await msg.waitFor();
+    assert.equal(await msg.getAttribute('data-error'),null);
+    assert.match(await msg.innerText(),/超过 64 MiB/);
+  }
+  const tooLarge = a.waitForEvent('download');
+  await a.locator('[data-discard]').click();
+  await tooLarge;
+  await a.locator('[data-message]').filter({hasText:'已保留本机队列'}).waitFor();
+  await a.locator('[data-sync]').filter({hasText:'存在冲突'}).waitFor();
+  await a.evaluate(() => { window.Blob = window.originalBlob; });
+  // Use a second, dependent restore on top of the real conflicting v1 edit.
+  // Abort each commit in turn, after put(), so success requires waiting for oncomplete.
+  const seed = await a.evaluate(async user => {
+    const read = async (name, modify) => new Promise((resolve,reject) => {
+      const req = indexedDB.open(name);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction('accounts',modify ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('accounts');
+        const row = store.get(user);
+        row.onsuccess = () => { if (modify) store.put(modify(row.result),user); };
+        tx.oncomplete = () => { db.close(); resolve(row.result); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    });
+    const legacy = 'hikari-desk-cloud-v1', commands = 'hikari-desk-commands-v2';
+    const cache = await read(legacy);
+    const changes = structuredClone(cache.pending[0].changes);
+    for (const change of changes) if (change.kind === 'sessions') {
+      change.expected++;
+      change.payload.minutes++;
+    }
+    const dependent = {id:crypto.randomUUID(),changes,command:{type:'restore',actions:[]}};
+    await read(commands,queue => ({...queue,pending:[dependent]}));
+    const put = IDBObjectStore.prototype.put;
+    const trace = [];
+    IDBObjectStore.prototype.put = function(value,key) {
+      const result = put.call(this,value,key);
+      if (key === user && this.name === 'accounts') {
+        const name = this.transaction.db.name;
+        trace.push(name);
+        if (name === window.failDb) this.transaction.abort();
+      }
+      return result;
+    };
+    window.queueProbe = async () => ({
+      legacy:(await read(legacy)).pending, commands:(await read(commands)).pending, trace:trace.splice(0),
+    });
+    window.releaseProbe = () => { IDBObjectStore.prototype.put = put; };
+    return {legacy:cache.pending,commands:[dependent]};
+  }, userA);
+  const savedNames = new Set();
+  let completeFile;
+  for (const failV2 of [true,false]) {
+    const commands = 'hikari-desk-commands-v2', cache = 'hikari-desk-cloud-v1';
+    await a.evaluate(name => { window.failDb = name; }, failV2 ? commands : cache);
+    const download = a.waitForEvent('download');
+    await a.locator('[data-discard]').click();
+    const file = await download;
+    savedNames.add(file.suggestedFilename());
+    completeFile ??= await file.path();
+    const backup = JSON.parse(await readFile(await file.path(),'utf8'));
+    assert.deepEqual(backup.cache.pending,seed.legacy);
+    assert.deepEqual(backup.commands.pending,seed.commands);
+    await a.locator('[data-message][data-error]').filter({hasText:failV2 ? '两个队列均未改变' : 'v2 命令已清除，v1 队列仍保留'}).waitFor();
+    assert.deepEqual(await a.evaluate(() => window.queueProbe()), {
+      legacy:seed.legacy, commands:failV2 ? seed.commands : [], trace:failV2 ? [commands] : [commands,cache],
+    });
+  }
+  assert.equal(savedNames.size,2);
+  await a.locator('[data-source]').setInputFiles(completeFile);
+  await a.getByRole('heading',{name:'待同步请求恢复预览'}).waitFor();
+  for (const operation of [...seed.legacy,...seed.commands]) {
+    await a.locator('summary').filter({hasText:operation.id}).waitFor();
+  }
+  assert.deepEqual(await a.evaluate(() => window.queueProbe()),{legacy:seed.legacy,commands:[],trace:[]});
+  await a.evaluate(() => window.releaseProbe());
+  console.log('Discard writes v2 first, preserves the v1 prefix on abort and keeps distinct recovery files.');
   const outboxDownload=a.waitForEvent('download');await a.getByRole('button',{name:'导出并放弃待同步修改'}).click();
   const outbox=await outboxDownload;assert.match(outbox.suggestedFilename(),/outbox/);
   await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
-  const downloadPromise=a.waitForEvent('download');await a.getByRole('button',{name:'导出完整云端备份'}).click();
+  const downloadPromise=a.waitForEvent('download');await a.getByRole('button',{name:'导出云端业务备份'}).click();
   const download=await downloadPromise;
   const backup=JSON.parse(await readFile(await download.path(),'utf8'));
   assert.ok(backup.rows.some(row=>row.deleted));assert.equal(backup.sha256.length,64);

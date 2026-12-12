@@ -119,6 +119,30 @@ try {
   await button('45 分', quick).click();
   await quick.locator('summary').click();
   await quick.getByLabel('质量或进展').selectOption('能够独立应用');
+  // Keep this form open while a second writer changes the persisted timezone.
+  const setStoredZone = zone => page.evaluate(zone => new Promise((resolve,reject) => {
+    const request = indexedDB.open('hikari-study-dashboard',2);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction('state','readwrite');
+      const store = tx.objectStore('state');
+      const row = store.get('current');
+      let previous;
+      row.onsuccess = () => {
+        const data = row.result.data;
+        previous = {zone:data.settings.timezone, sessions:data.sessions.length};
+        data.settings.timezone = zone;
+        store.put(row.result,'current');
+      };
+      tx.oncomplete = () => { db.close(); resolve(previous); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  }),zone);
+  const stored = await setStoredZone('America/Los_Angeles');
+  await button('保存学习记录', quick).click();
+  await status('当前时区下学习日期晚于今天');
+  assert.equal((await setStoredZone(stored.zone)).sessions,stored.sessions);
   await button('保存学习记录', quick).click();
   await status('学习记录已保存');
   await page.evaluate(() => new Promise((resolve, reject) => {
@@ -129,6 +153,7 @@ try {
       const store = tx.objectStore('state');
       const current = store.get('current');
       current.onsuccess = () => {
+        current.result.data.sessions[0].day = '2026-11-26';
         current.result.data.sessions[0].note = '独立完成 STL 练习 <b>原样显示</b>';
         store.put(current.result, 'current');
       };
@@ -139,11 +164,35 @@ try {
   }));
   await page.reload();
   await open('概览');
-  await total('45 分钟');
+  await total('0 分钟');
+  await open('记录');
+  const editImported = () => button('编辑', page.locator('.study-list li').filter({ hasText: '独立完成 STL 练习' }).first()).click();
+  await editImported();
+  const day = quick.getByLabel('学习日期');
+  assert.equal(await day.inputValue(),'2026-11-26');
+  await quick.getByLabel('实际时长').fill('46');
+  await button('保存修改', quick).click();
+  await status('学习记录已保存');
+  await text('#study-statistics','暂无投入记录');
+  await at('2026-11-26T05:00:00Z');
+  await text('#study-statistics','46 分');
+  await button('打开周复盘').click();
+  await text('#study-content','46 分');
+  await at('2026-11-25T06:00:00Z');
+  await page.waitForFunction(() => !document.querySelector('#study-content').innerText.includes('46 分'));
+  await open('计划');
+  const actual = page.locator('.study-card').filter({hasText:'该周实际投入'});
+  assert.doesNotMatch(await actual.innerText(),/46 分/);
+  await at('2026-11-26T05:00:00Z');
+  await actual.filter({hasText:'46 分'}).waitFor();
+  await at('2026-11-25T06:00:00Z');
   await open('记录');
   await expectNoOverflow('iPhone records');
   assert.equal(await page.locator('.study-list p b').count(), 0, 'escaped data');
-  await button('编辑', page.locator('.study-list li').filter({ hasText: '独立完成 STL 练习' }).first()).click();
+  await editImported();
+  assert.equal(await day.inputValue(),'2026-11-26');
+  assert.equal(await quick.getByLabel('实际时长').inputValue(),'46');
+  await day.fill('2026-11-25');
   await quick.getByLabel('实际时长').fill('120');
   await button('保存修改', quick).click();
   await status('学习记录已保存');
