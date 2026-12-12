@@ -34,6 +34,45 @@ try {
   await installDeskSchema(sql => observer.query(sql));
   await observer.query(await readFile('supabase/tests/rls_rollback.sql', 'utf8'));
   console.log('SQL rollback suite passed on real PostgreSQL.');
+  // Inspect effective grants after all migrations, including inherited PUBLIC privileges.
+  const tables = (await observer.query(`
+    select n.nspname || '.' || c.relname as name, c.relrowsecurity as rls,
+      has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') as anonymous,
+      has_table_privilege('authenticated', c.oid, 'SELECT') as readable,
+      has_table_privilege('authenticated', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') as writable
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relkind in ('r','p') and (n.nspname = 'desk_private'
+      or (n.nspname = 'public' and left(c.relname,5) = 'desk_'))`)).rows;
+  for (const name of ['public.desk_entities','public.desk_operations','desk_private.prep_receipts',
+    'desk_private.prep_coverage','desk_private.prep_events','desk_private.dot_snapshots','desk_private.prep_proposals']) {
+    assert.ok(tables.some(table => table.name === name), name);
+  }
+  for (const table of tables) {
+    assert.equal(table.rls, true, table.name);
+    assert.equal(table.anonymous, false, table.name);
+    assert.equal(table.writable, false, table.name);
+    assert.equal(table.readable, table.name === 'public.desk_entities', table.name);
+  }
+  const functions = (await observer.query(`
+    select p.oid::regprocedure::text as name, n.nspname, p.proname, p.prosecdef, p.proconfig,
+      has_function_privilege('anon',p.oid,'EXECUTE') as anonymous,
+      has_function_privilege('authenticated',p.oid,'EXECUTE') as authenticated
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'desk_private' or (n.nspname = 'public' and left(p.proname,5) = 'desk_')`)).rows;
+  const definers = functions.filter(fn => fn.prosecdef);
+  assert.ok(definers.some(fn => fn.proname === 'desk_dot_command'));
+  for (const fn of definers) {
+    assert.equal(fn.nspname, 'desk_private', fn.name);
+    assert.ok(fn.proconfig?.includes('search_path=""'), fn.name);
+  }
+  for (const fn of functions) assert.equal(fn.anonymous, false, fn.name);
+  for (const name of ['require_reviewable_dot_text','set_dot_proposal_writes','enable_rolling_prep']) {
+    const restricted = functions.filter(fn => fn.proname === name);
+    assert.ok(restricted.length, name);
+    for (const fn of restricted) assert.equal(fn.authenticated, false, fn.name);
+  }
+  console.log('Desk grants and RLS verified on %d tables, %d functions and %d definers.',
+    tables.length, functions.length, definers.length);
   const boundary = (await observer.query(`
     select desk_private.prep_day_start(date '2027-01-04','Asia/Shanghai') as new_year,
       extract(epoch from desk_private.prep_day_start(date '2027-03-15','America/New_York')
