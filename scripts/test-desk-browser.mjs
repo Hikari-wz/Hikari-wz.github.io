@@ -440,12 +440,27 @@ try {
   // Export outbox before discarding; migration can ingest it without sending raw stale RPCs.
   await a.goto('/desk/data/');await a.locator('[data-sync]').filter({hasText:'存在冲突'}).waitFor();
   await a.getByText('处理被阻止的待同步操作',{exact:true}).click();
-  // Simulate the serialized file just over the import limit without allocating 64 MiB.
+  // Simulate the exact size boundary and one byte over; the downloaded bytes remain real compact JSON.
   await a.evaluate(() => {
     window.originalBlob = Blob;
-    window.Blob = class extends Blob { get size() { return 64 * 1024 * 1024 + 1; } };
+    window.exportBytes = 64 * 1024 * 1024;
+    window.Blob = class extends Blob { get size() { return window.exportBytes; } };
   });
-  for (const [selector,label] of [['[data-outbox]','队列备份'],['[data-cloud-export]','云端快照']]) {
+  const exports = [['[data-outbox]','队列备份'],['[data-cloud-export]','云端快照']];
+  for (const [selector] of exports) {
+    const exported = a.waitForEvent('download');
+    await a.locator(selector).click();
+    const raw = await readFile(await (await exported).path(),'utf8');
+    assert.equal(raw,JSON.stringify(JSON.parse(raw)), 'compact backup');
+    await a.locator('[data-message]').filter({hasText:selector === '[data-outbox]' ? '已导出当前账号' : '云端业务备份已生成'}).waitFor();
+  }
+  await a.evaluate(() => { window.exportBytes++; });
+  const legacyDownload = a.waitForEvent('download');
+  await a.locator('[data-raw]').click();
+  const legacyBackup = JSON.parse(await readFile(await (await legacyDownload).path(),'utf8'));
+  assert.deepEqual(legacyBackup.entries.find(entry => entry.key === 'current').value,originalLegacy);
+  await a.locator('[data-raw-status]').filter({hasText:'超过 64 MiB'}).waitFor();
+  for (const [selector,label] of exports) {
     const exported = a.waitForEvent('download');
     await a.locator(selector).click();
     await exported;
@@ -463,7 +478,7 @@ try {
   const outboxDownload=a.waitForEvent('download');await a.getByRole('button',{name:'导出并放弃待同步修改'}).click();
   const outbox=await outboxDownload;assert.match(outbox.suggestedFilename(),/outbox/);
   await a.locator('[data-sync]').filter({hasText:'已同步'}).waitFor();
-  const downloadPromise=a.waitForEvent('download');await a.getByRole('button',{name:'导出完整云端备份'}).click();
+  const downloadPromise=a.waitForEvent('download');await a.getByRole('button',{name:'导出云端业务备份'}).click();
   const download=await downloadPromise;
   const backup=JSON.parse(await readFile(await download.path(),'utf8'));
   assert.ok(backup.rows.some(row=>row.deleted));assert.equal(backup.sha256.length,64);

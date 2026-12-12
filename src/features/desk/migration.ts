@@ -177,12 +177,14 @@ export async function legacyRaw(): Promise<unknown> {
     };
   });
 }
+export class LegacyFenceError extends Error {}
+
 // Preserve all original values, but fence loaded v2 clients before allowing cloud writes.
 export async function fenceLegacy() {
   const installed = await new Promise<number>((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard');
     // A previous blocked versionchange can queue this probe without firing onblocked.
-    const timer = setTimeout(() => reject(new Error('旧库检查超时，请关闭旧版窗口及其他正在初始化的标签页后重试。')), 4000);
+    const timer = setTimeout(() => reject(new LegacyFenceError('旧库检查超时，请关闭旧版窗口及其他正在初始化的标签页后重试。')), 4000);
     let missing = false;
     request.onupgradeneeded = () => { missing = true; request.transaction!.abort(); };
     request.onerror = () => { clearTimeout(timer); missing ? resolve(0) : reject(request.error); };
@@ -195,7 +197,7 @@ export async function fenceLegacy() {
     let cancelled = false;
     const timer = setTimeout(() => {
       cancelled = true;
-      reject(new Error('旧库升级等待超时，请关闭旧版窗口及其他正在初始化的标签页后重试。'));
+      reject(new LegacyFenceError('旧库升级等待超时，请关闭旧版窗口及其他正在初始化的标签页后重试。'));
     }, 4000);
     request.onupgradeneeded = () => {
       clearTimeout(timer);
@@ -206,7 +208,7 @@ export async function fenceLegacy() {
     request.onblocked = () => {
       clearTimeout(timer);
       cancelled = true;
-      reject(new Error('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
+      reject(new LegacyFenceError('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
     };
   });
 }

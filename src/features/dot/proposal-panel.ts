@@ -16,7 +16,7 @@ function fields(label: string, value: unknown) {
   details.append(el('summary', label), el('pre', JSON.stringify(value,null,2)));
   return details;
 }
-const privateWarning = '标题或备注含省略内容，无法核对原文。请在备考中心手动编辑该字段，再重新规划。';
+const privateWarning = '摘要、理由、标题或备注含省略内容，或提案与预览不一致，无法核对原文。请移除私密内容后重新规划。';
 function showPreview(preview: ProposalPreview, snapshot: DotSnapshot | null, recorded?: Record<string, number>) {
   const box = el('div');
   box.append(el('h3', preview.summary), el('p', '影响 ' + preview.affectedTaskCount + ' 项，保留 ' + preview.unchangedTaskCount + ' 项。'));

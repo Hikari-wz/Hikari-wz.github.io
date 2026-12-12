@@ -19,7 +19,7 @@ function setMessage(text: string, error = false) {
   message.toggleAttribute('data-error', error);
 }
 function download(value: unknown, label: string) {
-  const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(value)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a'); link.href = url;
   link.download = 'hikari-' + label + '-' + new Date().toISOString().slice(0, 10) + '.json'; link.click();
@@ -31,7 +31,12 @@ async function digest(value: unknown) {
     .map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 root.querySelector('[data-raw]')!.addEventListener('click', async () => {
-  try { download(await legacyRaw(), 'legacy-raw'); root.querySelector('[data-raw-status]')!.textContent = '原始备份已生成，请确认文件已保存。'; }
+  try {
+    const bytes = download(await legacyRaw(), 'legacy-raw');
+    root.querySelector('[data-raw-status]')!.textContent = bytes > backupLimit
+      ? '原始备份已生成。注意，文件超过 64 MiB，无法从本页导入。请确认下载完成并保留原数据。'
+      : '原始备份已生成，请确认文件已保存。';
+  }
   catch (error) { root.querySelector('[data-raw-status]')!.textContent = String(error); }
 });
 if (!cloudEnabled) {

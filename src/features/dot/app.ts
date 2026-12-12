@@ -2,6 +2,7 @@ import { planningFile } from './handoff.ts';
 import { proposalPanel } from './proposal-panel.ts';
 import { cloudEnabled, client, owner } from '../desk/client.ts';
 import { DotBindingLimitError, openCloudRepository, type VerifiedRead } from '../desk/repository.ts';
+import { LegacyFenceError } from '../desk/migration.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { validDay, monday } from '../study/time.ts';
 import { dotJson, dotSnapshot, snapshotText, type Binding, type DotSnapshot, type Observation } from './snapshot.ts';
@@ -72,6 +73,7 @@ async function mount(root: HTMLElement) {
   let bound: DotSnapshot | null = null;
   let current: DotSnapshot | null = null;
   let panel: ReturnType<typeof proposalPanel> | undefined;
+  let lastWritesEnabled: boolean | undefined;
   let failedBinding = false;
   let showOriginal = false;
   let termOptions: { id: string; name: string }[] = [];
@@ -359,10 +361,13 @@ async function mount(root: HTMLElement) {
       if (read.state === 'oversize' && read.history) addHistory(host, read.history.termId, read.history.upper);
       showBinding();
       showExports();
-      panel?.access(observation?.dotWritesEnabled);
+      lastWritesEnabled = observation?.dotWritesEnabled;
+      panel?.access(lastWritesEnabled);
     } catch (error) {
       if (ended) return;
       if (error instanceof DotBindingLimitError) {
+        if (!await active()) return;
+        panel?.access(current?.sync.state === 'verified' ? lastWritesEnabled : undefined);
         status.textContent = '已达到 50 条有效规划基线上限。请使用已有基线，或等一条基线到期后再开始新规划。仍可刷新快照。';
         return;
       }
@@ -426,7 +431,10 @@ async function mount(root: HTMLElement) {
       if (!error && !binding) saveBinding();
     }
     await refresh();
-  } catch {
-    if (!ended) { status.textContent = '无法打开学习快照。请检查登录与网络。'; retry.hidden = !repository; }
+  } catch (error) {
+    if (!ended) {
+      status.textContent = error instanceof LegacyFenceError ? error.message : '无法打开学习快照。请检查登录与网络。';
+      retry.hidden = !repository;
+    }
   }
 }

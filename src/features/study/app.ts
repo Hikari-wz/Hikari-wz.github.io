@@ -210,14 +210,17 @@ async function saveForm(form: HTMLFormElement) {
   const text = (name: string) => read(fields, name).trim();
   if (form.dataset.form === 'session') {
     const day = text('day');
-    if (!validDay(day) || day > now().day) throw new Error('学习日期必须是今天或更早。');
+    const original = key ? data.sessions.find(item => item.id === key) : undefined;
+    if (!validDay(day) || (day > now().day && day !== original?.day)) {
+      throw new Error('学习日期必须是今天或更早；已有记录可保留原日期。');
+    }
     const record: Session = {
       id: key || crypto.randomUUID(), day, subjectId: text('subjectId'),
       minutes: integer(fields, 'minutes'), quality: text('quality'), note: text('note'),
     };
     await commit(state => {
       if (key) {
-        requireCurrent(state.sessions.find(item => item.id === key), data.sessions.find(item => item.id === key));
+        requireCurrent(state.sessions.find(item => item.id === key), original);
       }
       replace(state.sessions, item => item.id === record.id, record);
     }, '学习记录已保存。');
@@ -663,7 +666,13 @@ function updateClock() {
   if (warning && data.timer) warning.hidden = timerMs(data.timer, Date.now()) < 14_400_000;
   const time = now();
   if (busy || container.querySelector('dialog[open]') || renderedMinute === `${time.day}:${time.minute}`) return;
-  if (active === 'overview') {
+  const dayChanged = !renderedMinute.startsWith(time.day + ':');
+  if (dayChanged && (active === 'records' || active === 'review')) {
+    // Keep the old rendered day while editing so a deferred tick can retry.
+    if (draftForm?.isConnected || document.activeElement?.closest('form') ||
+        (active === 'records' && sessionId)) return;
+    render();
+  } else if (active === 'overview') {
     render();
   } else if (active === 'plan') {
     const stage = stageText(data, time);

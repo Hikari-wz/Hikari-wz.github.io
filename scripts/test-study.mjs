@@ -144,6 +144,7 @@ test('future imported minutes remain editable but enter statistics only on their
   const {recordsView, reviewView} = await import('../src/features/study/views.ts');
   const data = emptyData();
   data.sessions = [session('today',week,'school-0',20),session('tomorrow',shiftDay(week,1),'school-0',45)];
+  assert.equal(remainingAvailable(planFor(data, [60,60,0,0,0,0,0]),data.sessions,noon),100);
   const filter = {week,track:'',subject:'',page:0};
   for (const now of [noon, {...noon,day:shiftDay(week,1)}]) {
     const html = recordsView(data,now,filter);

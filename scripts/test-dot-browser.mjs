@@ -96,6 +96,14 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await first.locator('[data-dot-binding]').filter({hasText:'原规划基线'}).waitFor();
     const original = await json(first);
     assert.ok(original.revision.snapshotId);
+    const terms = first.locator('[data-dot-controls] select[name=term]');
+    await terms.evaluate(select => {
+      select.add(new Option('合成其他学期','other-term'));
+      select.value = 'other-term';
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    for (const action of ['handoff','copy','download']) assert.equal(await button(first,action).isEnabled(),false);
+    await terms.selectOption(original.termId);
     const target = first.locator('[data-dot-controls] input[name=target]');
     await target.fill('');
     assert.equal(await button(first,'handoff').isEnabled(),false);
@@ -108,6 +116,19 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await button(first,'handoff').click();
     const bundle = JSON.parse(await readFile(await (await fileDownload).path(),'utf8'));
     assert.deepEqual(bundle.snapshot,original);
+    // Simulate elapsed monotonic time, not device clock skew. No file should be emitted.
+    const downloads = [];
+    const recordDownload = file => downloads.push(file);
+    first.on('download', recordDownload);
+    await first.evaluate(() => {
+      const advanced = performance.now() + 8 * 86400000;
+      Object.defineProperty(performance,'now',{value:() => advanced,configurable:true});
+      try { document.querySelector('[data-action=handoff]').click(); }
+      finally { delete performance.now; }
+    });
+    await first.locator('[data-handoff-info][role=status]').filter({hasText:'原基线已过期'}).waitFor();
+    first.off('download',recordDownload);
+    assert.equal(downloads.length,0);
     assert.equal(bundle.manifest.tasks,original.prep.tasks.length);
     assert.equal(bundle.proposalTemplate.snapshotId,original.revision.snapshotId);
     const task = original.prep.tasks.find(item => original.prep.currentTaskIds.includes(item.id));
@@ -136,17 +157,21 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     assert.match(await first.locator('[data-dot-binding]').innerText(), new RegExp(original.revision.snapshotId));
     assert.deepEqual(await json(first), original);
     assert.ok(await button(first,'refresh').isEnabled());
+    assert.ok(await button(first,'preview-proposal').isVisible());
     await first.unroute('**/rest/v1/rpc/desk_dot_read');
 
     await button(first,'refresh').click();
     await ready(first);
     assert.equal((await json(first)).revision.snapshotId,null);
     assert.match(await first.locator('[data-handoff-info]').innerText(),/查看原规划快照/);
+    assert.ok(await button(first,'handoff').isHidden());
     await button(first,'view-original').click();
+    assert.ok(await button(first,'handoff').isVisible());
     assert.deepEqual(await json(first),original);
     await button(first,'view-original').click();
     await first.reload();
     await ready(first);
+    assert.ok(await button(first,'handoff').isHidden());
     assert.match(await first.locator('[data-dot-binding]').innerText(),new RegExp(original.revision.snapshotId));
     assert.equal((await json(first)).revision.snapshotId,null);
 
@@ -191,6 +216,14 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const proposal = {...bundle.proposalTemplate,summary:'合成跨设备审核',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'合成审核后标题'},reason:'合成练习'}]};
     const input = first.locator('[data-proposal-input]');
+    const wrongFile = JSON.stringify(bundle);
+    await first.locator('[data-proposal-file]').setInputFiles({name:'plan.json',mimeType:'application/json',
+      buffer:Buffer.from(wrongFile)});
+    await first.waitForFunction(expected => document.querySelector('[data-proposal-input]')?.value === expected,wrongFile);
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'这是规划包'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
+    first.once('dialog', dialog => dialog.accept());
     await button(first,'proposal-template').click();
     const template = JSON.parse(await input.inputValue());
     assert.equal(template.schemaVersion,1);
@@ -228,6 +261,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const review = second.locator('[data-proposal-detail]');
     assert.match(await review.innerText(), /新标题 · 合成审核后标题/);
     assert.match(await review.innerText(), /原规划快照的负荷/);
+    assert.match(await review.innerText(), /读取详情时校内已记 [0-9]+ 分钟/);
     const sent = [];
     second.on('request',req => {
       if(req.url().endsWith('/desk_dot_command')) sent.push(req.postDataJSON().operation_id);
@@ -297,6 +331,11 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const urlPreviewHtml = await first.locator('[data-proposal-preview]').innerHTML();
     assert.match(urlPreviewHtml, /\[链接或凭据已省略\]/);
     assert.doesNotMatch(urlPreviewHtml, /example\.test\/calc-notes-ch3|example\.test\/ref/);
+    await input.fill(JSON.stringify({...urlProposal,proposalId:crypto.randomUUID(),
+      operations:[{action:'archive',taskId:'rolling-target',reason:'https://example.test/reason'}]}));
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'此案不可保存'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
     const rejectProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'不应生效的标题'},reason:'合成拒绝测试'}]};

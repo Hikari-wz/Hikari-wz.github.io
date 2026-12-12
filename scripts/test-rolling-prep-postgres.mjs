@@ -495,6 +495,8 @@ try {
   // PG-4b uppercase UUID create + merge.targetTaskId + legacy uppercase UUID edit & undo
   const pgFreshObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
   for (const operation of [edit(legacyUpperUuid, 'https://example.test/new'),
+    {action:'archive',taskId:'merge-src',reason:'https://example.test/archive'},
+    {action:'merge',taskId:'merge-src',targetTaskId:legacyUpperUuid,reason:'[链接或凭据已省略]'},
     {action:'edit',taskId:'merge-src',fields:{notes:'清空原链接'},reason:'旧值隐藏'}]) {
     await a.query('savepoint review_guard');
     await assert.rejects(save(a,pgFreshObs,[operation]),{code:'22023',detail:'DOT_PRIVATE_REVIEW_REQUIRED'});

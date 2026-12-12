@@ -32,7 +32,7 @@ const cloudMode = import.meta.env.PUBLIC_DESK_DATA_MODE === 'cloud';
             <a href="#dot-plan">导入提案</a>
             <a href="#dot-review">审核与撤销</a>
           </div>
-          <p data-handoff-info></p>
+          <p role="status" aria-live="polite" data-handoff-info></p>
           <div data-dot-summary></div>
           <div class="dot-export" data-dot-export hidden>
             <label class="study-field">快照 JSON<textarea readonly rows="6" wrap="off" data-dot-json></textarea></label>

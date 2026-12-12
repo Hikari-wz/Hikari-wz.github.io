@@ -278,12 +278,14 @@ export function sessionForm(data: StudyData, now: LocalTime, session?: Session, 
   const timer = settlement ? data.timer : null;
   const chosen = data.subjects.find(subject => subject.id === (timer?.subjectId ?? session?.subjectId));
   const date = session?.day ?? timer?.day ?? now.day;
+  const keepFuture = !!session && date > now.day;
   const subjects = data.subjects.filter(subject => !subject.archived || subject.id === chosen?.id);
   const controls = `
     ${settlement && settlement.minutes >= 240 ? '<p class="study-callout caution">计时已达 4 小时，请核对实际投入。</p>' : ''}
     ${settlement ? select('科目或项目', 'subjectId', subjects.map(subject =>
       option(subject.id, subject.name + (subject.archived ? '（已归档）' : ''), chosen?.id ?? '')).join(''), true) : subjectFields(data, chosen)}
-    ${fields(dateInput('学习日期', 'day', date > now.day ? now.day : date, now.day),
+    ${keepFuture ? '<p class="study-callout caution">此记录日期晚于今天，原日期将保留，到当天才计入统计。也可主动改为今天或更早。</p>' : ''}
+    ${fields(dateInput('学习日期', 'day', keepFuture || date <= now.day ? date : now.day, keepFuture ? date : now.day),
       numberInput('实际时长（分钟）', 'minutes', session?.minutes ?? settlement?.minutes ?? 30, 1, 1440))}
     ${settlement ? '' : actions(...[15, 30, 45, 60, 90, 120].map(minutes => button(`${minutes} 分`, 'quick-minute', '', String(minutes))))}
     <details ${settlement || session?.quality || session?.note ? 'open' : ''}><summary>质量与成果（可选）</summary>

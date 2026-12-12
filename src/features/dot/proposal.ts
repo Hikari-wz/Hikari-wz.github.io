@@ -409,6 +409,10 @@ export function validateProposalEnvelope(raw: string):
   if (!isPlainObject(root)) {
     return { ok: false, byteLength: parsed.byteLength, issues: [{ path: '$', message: '提案顶层必须是 JSON 对象。' }] };
   }
+  if (root.format === 'hikari-dot-planning') {
+    push('$.format','这是规划包，请仅导入填写好的提案 JSON，不要导入整个规划包。');
+    return {ok:false, byteLength:parsed.byteLength, issues};
+  }
   for (const key of Object.keys(root)) {
     if (!(envelopeFields as readonly string[]).includes(key)) {
       push(`$.${key}`, `不允许的顶层字段 "${key}"。禁止传入 actor、approved、done、patch、预算或任意实体 changes。`);
@@ -1429,15 +1433,25 @@ export function simulateDotProposal(
   };
 }
 
-// Match the requested keys even when two different URLs redact to identical text.
+// Only changed task fields need review; untouched private notes must survive moves.
 export function needsPrivateReview(request: CanonicalProposal, preview: ProposalPreview) {
-  if (!request?.operations || preview.items.length !== request.operations.length) return true;
-  return preview.items.some(item => {
-    const op = request.operations[item.index];
-    if (!op || op.action !== item.action) return true;
+  const hidden = (value: string | undefined) => typeof value !== 'string' ||
+    value.includes(DOT_REDACTION) || snapshotText(value) !== value;
+  if (!Array.isArray(request?.operations) || !Array.isArray(preview?.items) ||
+      !request.operations.length || preview.items.length !== request.operations.length ||
+      hidden(preview.summary) || request.summary !== preview.summary) return true;
+  return preview.items.some((item, index) => {
+    const op = request.operations[index];
+    if (!op || item?.index !== index || op.action !== item.action ||
+        hidden(item.reason) || op.reason !== item.reason) return true;
+    if (op.action === 'archive' || op.action === 'merge') {
+      return item.after?.length !== 1 || item.after[0]?.reason !== op.reason;
+    }
     if (op.action !== 'edit' && op.action !== 'create') return false;
     const fields = op.action === 'edit' ? op.fields : op;
+    if (!fields || item.after?.length !== 1 || (op.action === 'edit' && item.before?.length !== 1)) return true;
     return (['title', 'notes'] as const).some(key => Object.hasOwn(fields, key) &&
-      [...item.before, ...item.after].some(task => task[key]?.includes(DOT_REDACTION)));
+      (hidden(fields[key]) || fields[key] !== item.after[0]?.[key] ||
+        (op.action === 'edit' && hidden(item.before[0]?.[key]))));
   });
 }

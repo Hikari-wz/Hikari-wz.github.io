@@ -1111,12 +1111,30 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
     assert.equal(pg4Detail.liveRecordedSchoolMinutes[targetWeek],20);
     const beforeGuard = await fixture.snapshot(userA);
     await fixture.db.exec(await (await import('node:fs/promises')).readFile('supabase/migrations/'+migration,'utf8'));
+    // Exercise the intermediate deployment too: the first trigger protected
+    // titles and notes but did not guard reasons on pre-existing pending rows.
+    const archive = {action:'archive',taskId:'merge-src',reason:urlNotes};
+    const legacyReason = {...JSON.parse(pg4Raw), proposalId:randomUUID(), operations:[archive]};
+    await cmdRpc(randomUUID(),{type:'save',proposalJson:JSON.stringify(legacyReason)});
+    const legacyDetail = await detailRpc(legacyReason.proposalId);
+    assert.equal(needsPrivateReview(legacyDetail.request,legacyDetail.preview),true);
+    await fixture.db.exec(await (await import('node:fs/promises')).readFile(
+      'supabase/migrations/20261212020000_dot_review_reasons.sql','utf8'));
     const blocked = {code:'22023',detail:'DOT_PRIVATE_REVIEW_REQUIRED'};
+    await assert.rejects(cmdRpc(randomUUID(), {type:'apply',proposalId:legacyReason.proposalId,expectedVersion:1}),blocked);
+    assert.equal((await detailRpc(legacyReason.proposalId)).status,'pending');
+    await cmdRpc(randomUUID(),{type:'reject',proposalId:legacyReason.proposalId,expectedVersion:1,reason:'重新规划'});
+    await assert.rejects(cmdRpc(randomUUID(), {type:'save',proposalJson:JSON.stringify({
+      ...legacyReason, proposalId:randomUUID(), summary:urlNotes, operations:[{...archive,reason:'归档'}],
+    })}),blocked);
     await assert.rejects(cmdRpc(randomUUID(), {type:'apply',proposalId:pg4Pid,expectedVersion:1}),blocked);
     assert.deepEqual(await fixture.snapshot(userA),beforeGuard);
     assert.equal((await detailRpc(pg4Pid)).status,'pending');
     await cmdRpc(randomUUID(),{type:'reject',proposalId:pg4Pid,expectedVersion:1,reason:'无法核对'});
-    for (const op of [JSON.parse(pg4Raw).operations[0], JSON.parse(pg4Raw).operations[3],
+    for (const op of [archive, {...archive,reason:'[链接或凭据已省略]'},
+      {action:'merge',taskId:'merge-src',targetTaskId:'Task-Mixed-Case',reason:urlNotes},
+      {...JSON.parse(pg4Raw).operations[2],reason:urlNotes},
+      JSON.parse(pg4Raw).operations[0], JSON.parse(pg4Raw).operations[3],
       {action:'edit',taskId:'Task-Mixed-Case',fields:{title:'[链接或凭据已省略]'},reason:'占位符'}]) {
       const proposalJson = JSON.stringify({...JSON.parse(pg4Raw),proposalId:randomUUID(),operations:[op]});
       await assert.rejects(cmdRpc(randomUUID(),{type:'save',proposalJson}),blocked);
@@ -1146,13 +1164,29 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
   }
 });
 
-test('obscured notes require private review only if the proposal writes them', () => {
+test('review requires a matching visible summary, ordered actions, reasons and written fields', () => {
   const hidden = '[链接或凭据已省略]';
-  const check = (fields, notes) => needsPrivateReview(
-    {operations:[{action:'edit',fields}]},
-    {items:[{index:0,action:'edit',before:[{notes:hidden}],after:[{notes}]}]},
+  const check = (op, item = {}, summary = '摘要') => needsPrivateReview(
+    {summary,operations:[{reason:'原因',...op}]},
+    {summary,items:[{index:0,action:op.action,reason:'原因',before:[{}],after:[{}],...item}]},
   );
-  assert.equal(check({estimateMinutes:20},hidden),false);
-  assert.equal(check({notes:'替换'},'替换'),true);
-  assert.equal(check({notes:hidden},hidden),true);
+  const estimate = {action:'edit',fields:{estimateMinutes:20}};
+  assert.equal(check(estimate,{before:[{notes:hidden}],after:[{notes:hidden}]}),false);
+  assert.equal(check(estimate,{index:1}),true);
+  assert.equal(check(estimate,{action:'create'}),true);
+  assert.equal(check(estimate,{},hidden),true);
+  assert.equal(check(estimate,{reason:'不同'}),true);
+  assert.equal(check(estimate,{reason:hidden}),true);
+  for (const key of ['notes','title']) {
+    const fields = {[key]:hidden};
+    assert.equal(check({action:'edit',fields:{[key]:'新值'}},{before:[fields],after:[{[key]:'新值'}]}),true);
+    assert.equal(check({action:'edit',fields},{after:[fields]}),true);
+    assert.equal(check({action:'create',...fields},{before:[],after:[fields]}),true);
+    assert.equal(check({action:'create',[key]:'可见'},{before:[],after:[{[key]:'可见'}]}),false);
+  }
+  for (const action of ['archive','merge']) {
+    assert.equal(check({action,reason:hidden},{reason:hidden,after:[{reason:hidden}]}),true);
+    assert.equal(check({action},{after:[{reason:hidden}]}),true);
+    assert.equal(check({action},{after:[{reason:'原因'}]}),false);
+  }
 });
