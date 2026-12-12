@@ -1,5 +1,7 @@
 # Dot 工作流专项审计 · 2026-12-11
 
+> 下文记录 b96de55 阶段。2026-12-12 新增了服务端迁移，更改了隐藏字段保存规则。当前结论及上线条件见 [PR #42 复验](PR42_FOLLOWUP.md)。
+
 实施 · Codex，关联 [#35](https://github.com/Hikari-wz/Hikari-wz.github.io/issues/35)。Git 历史确认 #41 合入 main，#35 仍开放。正式站和预览站 Chrome 实访均显示登录表单及手册，未使用真实凭据。
 
 ## 协议、事务和可信边界

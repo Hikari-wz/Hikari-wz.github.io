@@ -99,7 +99,10 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const target = first.locator('[data-dot-controls] input[name=target]');
     await target.fill('');
     assert.equal(await button(first,'handoff').isEnabled(),false);
+    for (const action of ['copy','download']) assert.equal(await button(first,action).isEnabled(),false);
     await target.fill(original.targetWeek);
+    await target.dispatchEvent('change');
+    for (const action of ['copy','download']) assert.equal(await button(first,action).isEnabled(),true);
     assert.equal(await button(first,'handoff').isEnabled(),true);
     const fileDownload = first.waitForEvent('download');
     await button(first,'handoff').click();
@@ -138,6 +141,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await button(first,'refresh').click();
     await ready(first);
     assert.equal((await json(first)).revision.snapshotId,null);
+    assert.match(await first.locator('[data-handoff-info]').innerText(),/查看原规划快照/);
     await button(first,'view-original').click();
     assert.deepEqual(await json(first),original);
     await button(first,'view-original').click();
@@ -269,30 +273,28 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await ready(first);
     const freshOriginal = await json(first);
     assert.ok(freshOriginal.revision.snapshotId && freshOriginal.revision.snapshotId !== original.revision.snapshotId);
-    // Probe BR-1 (P1-2): same-tab bound preview/save with URL in notes must normalize redaction consistently
-    // without false diff mismatch, while keeping rendered preview/detail redacted.
+    // Preview an explicit merge into a new task without changing the user's data.
+    const destination = crypto.randomUUID();
+    const sourceTask = freshOriginal.prep.tasks.find(t => t.id === 'rolling-target');
+    await input.fill(JSON.stringify({...bundle.proposalTemplate, snapshotId:freshOriginal.revision.snapshotId,
+      proposalId:crypto.randomUUID(),summary:'合成合并',operations:[
+        {action:'create',taskId:destination,week:freshOriginal.targetWeek,courseId:sourceTask.courseId,title:'目标练习',reason:'新建'},
+        {action:'merge',taskId:sourceTask.id,targetTaskId:destination,reason:'归并'},
+      ]}));
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'并入 目标练习 · '+destination}).waitFor();
+    // Redacted fields can be inspected, but not saved.
     const urlProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成含链接备注提案',
       operations:[{action:'edit',taskId:'rolling-target',fields:{notes:'复习讲义见 https://example.test/calc-notes-ch3'},reason:'附参考链接 https://example.test/ref'}]};
     await input.fill(JSON.stringify(urlProposal));
     await button(first,'preview-proposal').click();
-    await button(first,'save-proposal').waitFor({state:'visible'});
+    await first.locator('[data-proposal-preview]').filter({hasText:'此案不可保存'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
     assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /原快照模拟与云端业务差异不一致/);
     const urlPreviewHtml = await first.locator('[data-proposal-preview]').innerHTML();
     assert.match(urlPreviewHtml, /\[链接或凭据已省略\]/);
     assert.doesNotMatch(urlPreviewHtml, /example\.test\/calc-notes-ch3|example\.test\/ref/);
-    await button(first,'save-proposal').click();
-    await first.locator('[data-proposal-detail]').filter({hasText:'合成含链接备注提案'}).waitFor();
-    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
-    assert.doesNotMatch(await first.locator('[data-proposal-detail]').innerHTML(), /example\.test\/calc-notes-ch3|example\.test\/ref/);
-
-    await button(second,'list-proposals').click();
-    await second.getByRole('button',{name:'待审核 · 合成含链接备注提案',exact:true}).click();
-    await review.filter({hasText:'无法核对原文'}).waitFor();
-    assert.equal(await button(second,'apply-proposal').count(),0);
-    assert.equal(await button(second,'reject-proposal').isVisible(),true);
-    assert.doesNotMatch(await review.innerHTML(), /example\.test/);
-
     const rejectProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'不应生效的标题'},reason:'合成拒绝测试'}]};
@@ -302,7 +304,17 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await first.locator('[data-proposal-detail]').filter({hasText:'合成拒绝与复读恢复'}).waitFor();
     await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
     await button(second,'list-proposals').click();
+    // Emulate detail from a pre-migration pending row. SQL upgrade is covered separately.
+    await second.route('**/rest/v1/rpc/desk_dot_proposal',async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.preview.items[0].after[0].title = '[链接或凭据已省略]';
+      await route.fulfill({response,json});
+    },{times:1});
     await second.getByRole('button',{name:'待审核 · 合成拒绝与复读恢复',exact:true}).click();
+    await review.filter({hasText:'无法核对原文'}).waitFor();
+    assert.equal(await button(second,'apply-proposal').count(),0);
+    assert.doesNotMatch(await review.innerHTML(), /example\.test/);
     await button(second,'reject-proposal').waitFor();
     await second.getByLabel('拒绝理由').fill('合成拒绝理由');
     await second.route('**/rest/v1/rpc/desk_dot_proposal', route => route.fulfill({status:503,json:{message:'synthetic readback outage'}}), {times:1});

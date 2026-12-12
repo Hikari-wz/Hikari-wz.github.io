@@ -315,6 +315,37 @@ try {
   const blockedPage = await blockedContext.newPage();
   await login(blockedPage,'a@example.test','/desk/data/',false);
   await blockedPage.locator('[data-message]').filter({hasText:'请关闭旧版'}).waitFor();
+  const queued = await blockedContext.newPage();
+  await queued.goto('/desk/data/');
+  await queued.locator('[data-message]').filter({hasText:'旧库检查超时'}).waitFor({timeout:12000});
+  assert.equal(await older.evaluate(() => new Promise((resolve,reject) => {
+    window.oldClient.close();
+    const req = indexedDB.open('hikari-study-dashboard');
+    req.onsuccess = () => { resolve(req.result.version); req.result.close(); };
+    req.onerror = () => reject(req.error);
+  })),2);
+  // A competing upgrade enters the queue immediately after a successful probe.
+  const racing = await blockedContext.newPage();
+  await racing.addInitScript(() => {
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (...args) => {
+      const request = open(...args);
+      if (args[0] === 'hikari-study-dashboard' && args.length === 1) {
+        request.addEventListener('success', () => {
+          const competing = open(args[0],3);
+          competing.onupgradeneeded = () => competing.transaction.abort();
+        });
+      }
+      return request;
+    };
+  });
+  await older.evaluate(() => new Promise((resolve,reject) => {
+    const req = indexedDB.open('hikari-study-dashboard',2);
+    req.onsuccess = () => { window.oldClient = req.result; resolve(); };
+    req.onerror = () => reject(req.error);
+  }));
+  await racing.goto('/desk/data/');
+  await racing.locator('[data-message]').filter({hasText:'旧库升级等待超时'}).waitFor({timeout:12000});
   assert.equal(await older.evaluate(() => new Promise((resolve,reject) => {
     window.oldClient.close();
     const req = indexedDB.open('hikari-study-dashboard');
@@ -414,6 +445,15 @@ try {
     window.originalBlob = Blob;
     window.Blob = class extends Blob { get size() { return 64 * 1024 * 1024 + 1; } };
   });
+  for (const [selector,label] of [['[data-outbox]','队列备份'],['[data-cloud-export]','云端快照']]) {
+    const exported = a.waitForEvent('download');
+    await a.locator(selector).click();
+    await exported;
+    const msg = a.locator('[data-message]').filter({hasText:'已生成'+label+'。注意'});
+    await msg.waitFor();
+    assert.equal(await msg.getAttribute('data-error'),null);
+    assert.match(await msg.innerText(),/超过 64 MiB/);
+  }
   const tooLarge = a.waitForEvent('download');
   await a.locator('[data-discard]').click();
   await tooLarge;

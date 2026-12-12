@@ -181,20 +181,30 @@ export async function legacyRaw(): Promise<unknown> {
 export async function fenceLegacy() {
   const installed = await new Promise<number>((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard');
+    // A previous blocked versionchange can queue this probe without firing onblocked.
+    const timer = setTimeout(() => reject(new Error('旧库检查超时，请关闭旧版窗口及其他正在初始化的标签页后重试。')), 4000);
     let missing = false;
     request.onupgradeneeded = () => { missing = true; request.transaction!.abort(); };
-    request.onerror = () => missing ? resolve(0) : reject(request.error);
-    request.onsuccess = () => { const version = request.result.version; request.result.close(); resolve(version); };
+    request.onerror = () => { clearTimeout(timer); missing ? resolve(0) : reject(request.error); };
+    request.onsuccess = () => { clearTimeout(timer); const version = request.result.version; request.result.close(); resolve(version); };
   });
   if (!installed || installed >= 3) return;
   await new Promise<void>((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard', 3);
     // blocked does not cancel an IndexedDB version change. Do not upgrade after reporting failure.
     let cancelled = false;
-    request.onupgradeneeded = () => { if (cancelled) request.transaction!.abort(); };
-    request.onsuccess = () => { request.result.close(); resolve(); };
-    request.onerror = () => reject(request.error);
+    const timer = setTimeout(() => {
+      cancelled = true;
+      reject(new Error('旧库升级等待超时，请关闭旧版窗口及其他正在初始化的标签页后重试。'));
+    }, 4000);
+    request.onupgradeneeded = () => {
+      clearTimeout(timer);
+      if (cancelled) request.transaction!.abort();
+    };
+    request.onsuccess = () => { clearTimeout(timer); request.result.close(); resolve(); };
+    request.onerror = () => { clearTimeout(timer); reject(request.error); };
     request.onblocked = () => {
+      clearTimeout(timer);
       cancelled = true;
       reject(new Error('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
     };

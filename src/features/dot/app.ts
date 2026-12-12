@@ -123,21 +123,24 @@ async function mount(root: HTMLElement) {
     } else if (failedBinding) bindingHost.append(element('p', '无法验证原规划基线。请使用原始文件核对，或显式开始新规划。'));
     bindButton.textContent = binding || failedBinding ? '开始新规划' : '开始规划';
   }
+  const copy = root.querySelector<HTMLButtonElement>('[data-action=copy]')!;
+  const saveJson = root.querySelector<HTMLButtonElement>('[data-action=download]')!;
+  let serverOffset = 0;
   function updateHandoff() {
     const source = showOriginal ? bound : current;
     handoff.hidden = !source || source !== bound || current?.sync.state !== 'verified';
-    if (!source || handoff.hidden) {
-      info.textContent = '';
-      return;
-    }
-    const matches = source.termId === terms.value && source.targetWeek === target.value;
-    handoff.disabled = busy || !matches;
-    info.textContent = matches
-      ? '原基线 · ' + source.targetWeek + ' · ' + source.prep.tasks.length + ' 项任务 · ' +
-        source.academic.schedule.length + ' 项日程。规划包包含完整快照和提案模板，备注可能含私人信息。'
-      : '所选学期或目标周与原基线不同。请开始新规划，或恢复原选择后下载。';
+    const matches = source && (source.termId ?? '') === terms.value && source.targetWeek === target.value;
+    handoff.disabled = copy.disabled = saveJson.disabled = busy || !matches;
+    textarea.disabled = !matches;
+    if (!source) info.textContent = '';
+    else if (!matches) info.textContent = '所选学期或目标周与快照不同。请刷新、开始新规划或恢复原选择后导出。';
+    else if (!handoff.hidden) info.textContent = '原基线 · ' + source.targetWeek + ' · ' + source.prep.tasks.length +
+      ' 项任务 · ' + source.academic.schedule.length + ' 项日程。规划包包含完整快照和提案模板，备注可能含私人信息。';
+    else if (bound && current?.sync.state === 'verified') info.textContent = '当前显示最新快照。如需下载原规划包，请先点击「查看原规划快照」。';
+    else info.textContent = '';
   }
   form.addEventListener('input', updateHandoff);
+  form.addEventListener('change', updateHandoff);
   function showExports() {
     const source = showOriginal ? bound : current;
     updateHandoff();
@@ -312,7 +315,7 @@ async function mount(root: HTMLElement) {
     }
     if (start && (binding || failedBinding) && !window.confirm('开始新规划并替换此标签页的绑定？已下载的旧快照仍引用原 ID。')) return;
     busy = true;
-    handoff.disabled = true;
+    updateHandoff();
     panel?.access(undefined);
     refreshButton.disabled = bindButton.disabled = retry.disabled = true;
     status.textContent = '正在核对云端数据…';
@@ -322,6 +325,7 @@ async function mount(root: HTMLElement) {
       if (!await active()) return;
       const sameScope = current && (!terms.value || current.termId === terms.value);
       const observation = read.state === 'verified' ? read.observation as Observation : null;
+      if (observation) serverOffset = Date.parse(observation.serverNow) - performance.now();
       showOriginal = false;
       const generated = dotSnapshot(read, terms.value || null, target.value || null);
       current = generated ?? (sameScope && current ? {
@@ -378,8 +382,8 @@ async function mount(root: HTMLElement) {
   handoff.onclick = () => {
     updateHandoff();
     if (ended || busy || handoff.hidden || handoff.disabled || !bound || !binding) return;
-    if (Date.parse(binding.expiresAt) <= Date.now()) {
-      info.textContent = '按设备时间，原基线已过期。请刷新核对后开始新规划。';
+    if (Date.parse(binding.expiresAt) <= serverOffset + performance.now()) {
+      info.textContent = '按上次云端时间估算，原基线已过期。请刷新核对后开始新规划。';
       return;
     }
     const json = planningFile(bound);
@@ -389,12 +393,16 @@ async function mount(root: HTMLElement) {
   form.onsubmit = event => { event.preventDefault(); void refresh(); };
   bindButton.onclick = () => void refresh(true);
   retry.onclick = () => void refresh();
-  root.querySelector<HTMLButtonElement>('[data-action=copy]')!.onclick = async () => {
+  copy.onclick = async () => {
+    updateHandoff();
+    if (copy.disabled) return;
     if (!textarea.value || ended) return;
     try { await navigator.clipboard.writeText(textarea.value); if (!ended) status.textContent = '已复制快照 JSON。'; }
     catch { if (!ended) { textarea.focus(); textarea.select(); status.textContent = '无法访问剪贴板，已选中文本，可手动复制。'; } }
   };
-  root.querySelector<HTMLButtonElement>('[data-action=download]')!.onclick = () => {
+  saveJson.onclick = () => {
+    updateHandoff();
+    if (saveJson.disabled) return;
     if (textarea.value && !ended) download('dot-workspace', textarea.value);
   };
   try {
@@ -407,7 +415,7 @@ async function mount(root: HTMLElement) {
     window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
     window.addEventListener('online', () => { if (!ended && !busy) void refresh(); });
     repository = await openCloudRepository();
-    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding ?? undefined, () => boundObservation, () => refresh());
+    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding ?? undefined, () => boundObservation, () => refresh(), () => current);
     let id: string | null = null;
     try { id = sessionStorage.getItem(storageKey()); } catch { /* Snapshot binding remains in memory. */ }
     if (id) {

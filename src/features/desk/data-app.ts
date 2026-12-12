@@ -298,23 +298,29 @@ if (!cloudEnabled) {
       const v2 = await repository.prepProtocol() === 2;
       const bytes = download({ format: 'hikari-desk-cloud', version: 1, schema: v2 ? 2 : 1, exportedAt: new Date().toISOString(),
         ...(v2 ? { businessRows: data } : { rows: data }), sha256: await digest(data) }, 'cloud-backup');
-      if (bytes > backupLimit) throw new Error('已生成云端快照，但超过 64 MiB，无法从本页导入。请保留原数据。');
+      if (bytes > backupLimit) return setMessage('已生成云端快照。注意，文件超过 64 MiB，无法从本页导入。请确认下载完成并保留原数据。');
       setMessage('云端业务备份已生成（含备考任务、资料元数据和删除墓碑）。资料文件本体请在备考资料视图逐项下载归档；待同步修改请另行导出队列。');
     }));
-    const outbox = async () => {
+    const outbox = async (discard: boolean) => {
       const backup = await outboxBackup();
       const { accountId, cache, commands } = backup;
       const bytes = download({ format: 'hikari-desk-outbox', version: commands.pending.length ? 2 : 1, exportedAt: new Date().toISOString(),
         cache, ...(commands.pending.length ? { accountId, commands: { pending: commands.pending } } : {}) }, 'outbox');
-      if (bytes > backupLimit) throw new Error('已生成队列备份，但超过 64 MiB，无法从本页导入。已保留本机队列，请勿清理浏览器数据。');
+      if (bytes > backupLimit) {
+        const warning = '已生成队列备份。注意，文件超过 64 MiB，无法从本页导入。';
+        if (discard) throw new Error(warning + '已阻止放弃操作，已保留本机队列，请勿清理浏览器数据。');
+        setMessage(warning + '请确认下载完成并保留原数据。');
+        return;
+      }
       return backup;
     };
     outboxBtn.addEventListener('click', () => void run(async () => {
-      await outbox();
+      if (!await outbox(false)) return;
       setMessage('已导出当前账号在本设备的缓存与待同步队列。请妥善保存，以便核对或作为来源文件导入。');
     }));
     root.querySelector('[data-discard]')!.addEventListener('click', () => void run(async () => {
-      const backup = await outbox();
+      const backup = await outbox(true);
+      if (!backup) return;
       if (!confirm(
         '对象：当前账号在本设备的全部待同步修改。\n' +
         '后果：确认后将永久清除本设备的待同步队列并重新读取云端数据；未同步的修改仅能通过刚才下载的队列备份文件重新预览导入。\n\n' +

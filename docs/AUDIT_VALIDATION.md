@@ -1,5 +1,7 @@
 # Hikari’s Space 验证与交接 · 2026-12-11
 
+> 下文记录 b96de55 阶段。2026-12-12 新增了服务端迁移，更改了隐藏字段保存规则。当前结论及上线条件见 [PR #42 复验](PR42_FOLLOWUP.md)。
+
 实施 · Codex，关联 [PR #42](https://github.com/Hikari-wz/Hikari-wz.github.io/pull/42)、[#35](https://github.com/Hikari-wz/Hikari-wz.github.io/issues/35)。参阅 [Dot 专项](DOT_AUDIT.md)、[全站审计](SITE_AUDIT.md)、[操作手册](DOT_WORKFLOW.md)。
 
 ## 范围与结论
