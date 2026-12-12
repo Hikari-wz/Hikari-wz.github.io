@@ -278,12 +278,14 @@ export function sessionForm(data: StudyData, now: LocalTime, session?: Session, 
   const timer = settlement ? data.timer : null;
   const chosen = data.subjects.find(subject => subject.id === (timer?.subjectId ?? session?.subjectId));
   const date = session?.day ?? timer?.day ?? now.day;
+  const keepFuture = !!session && date > now.day;
   const subjects = data.subjects.filter(subject => !subject.archived || subject.id === chosen?.id);
   const controls = `
     ${settlement && settlement.minutes >= 240 ? '<p class="study-callout caution">计时已达 4 小时，请核对实际投入。</p>' : ''}
     ${settlement ? select('科目或项目', 'subjectId', subjects.map(subject =>
       option(subject.id, subject.name + (subject.archived ? '（已归档）' : ''), chosen?.id ?? '')).join(''), true) : subjectFields(data, chosen)}
-    ${fields(dateInput('学习日期', 'day', date > now.day ? now.day : date, now.day),
+    ${keepFuture ? '<p class="study-callout caution">此记录日期晚于今天，原日期将保留，到当天才计入统计。也可主动改为今天或更早。</p>' : ''}
+    ${fields(dateInput('学习日期', 'day', keepFuture || date <= now.day ? date : now.day, keepFuture ? date : now.day),
       numberInput('实际时长（分钟）', 'minutes', session?.minutes ?? settlement?.minutes ?? 30, 1, 1440))}
     ${settlement ? '' : actions(...[15, 30, 45, 60, 90, 120].map(minutes => button(`${minutes} 分`, 'quick-minute', '', String(minutes))))}
     <details ${settlement || session?.quality || session?.note ? 'open' : ''}><summary>质量与成果（可选）</summary>
@@ -350,7 +352,7 @@ export function history(data: StudyData, now: LocalTime, filter: RecordFilters, 
 function statistics(data: StudyData, now: LocalTime, selectedWeek: string) {
   const current = monday(now.day);
   const rows = Array.from({ length: 8 }, (_, index) => shiftDay(current, -7 * index)).map(week => {
-    const stats = summarize(data, weekSessions(data, week));
+    const stats = summarize(data, weekSessions(data, week).filter(session => session.day <= now.day));
     return { week, stats, plan: data.plans.find(plan => plan.week === week) };
   });
   const fullest = Math.max(1, ...rows.map(row => row.stats.total));
@@ -359,7 +361,7 @@ function statistics(data: StudyData, now: LocalTime, selectedWeek: string) {
     <div class="study-trend" aria-hidden="true">${tracks.map((track, index) =>
       `<span data-track="${track}" style="width:${stats.actual[index] * 100 / fullest}%"></span>`).join('')}</div>
     <small>${tracks.map((track, index) => `${trackName(track)} ${duration(stats.actual[index])}`).join(' · ')}</small>`));
-  const stats = summarize(data, selectedWeek ? weekSessions(data, selectedWeek) : data.sessions);
+  const stats = summarize(data, (selectedWeek ? weekSessions(data, selectedWeek) : data.sessions).filter(session => session.day <= now.day));
   const plan = data.plans.find(plan => plan.week === selectedWeek);
   const hasTrend = rows.some(row => row.stats.total || row.plan);
   return `<section class="study-card" id="study-statistics" tabindex="-1"><h2>统计与成果</h2>
@@ -398,7 +400,7 @@ export function recordsView(data: StudyData, now: LocalTime, filter: RecordFilte
 export function reviewView(data: StudyData, now: LocalTime, week: string) {
   const review = data.reviews.find(item => item.week === week);
   const plan = data.plans.find(plan => plan.week === week);
-  const sessions = weekSessions(data, week);
+  const sessions = weekSessions(data, week).filter(session => session.day <= now.day);
   const stats = summarize(data, sessions);
   const next = shiftDay(week, 7);
   const nextPlan = data.plans.find(plan => plan.week === next);

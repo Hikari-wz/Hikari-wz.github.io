@@ -164,10 +164,25 @@ export function mergePreview(cloud: DeskData, source: DeskData, deleted: Set<str
 export async function legacyRaw(): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard');
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new Error('打开旧库超时，请关闭旧版窗口及正在升级的标签页后重试导出。'));
+    }, 4000);
     request.onupgradeneeded = () => request.transaction!.abort();
-    request.onerror = () => reject(new Error('当前浏览器没有可读取的旧数据。'));
+    request.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error('当前浏览器没有可读取的旧数据。'));
+    };
     request.onsuccess = () => {
+      clearTimeout(timer);
       const db = request.result;
+      if (expired) { db.close(); return; }
+      if (!db.objectStoreNames.contains('state')) {
+        db.close();
+        reject(new Error('旧库缺少可读取的数据表，请保留原数据。'));
+        return;
+      }
       const tx = db.transaction('state', 'readonly');
       const read = tx.objectStore('state').getAll();
       const keys = tx.objectStore('state').getAllKeys();
@@ -177,21 +192,38 @@ export async function legacyRaw(): Promise<unknown> {
     };
   });
 }
+export class LegacyFenceError extends Error {}
+
 // Preserve all original values, but fence loaded v2 clients before allowing cloud writes.
 export async function fenceLegacy() {
   const installed = await new Promise<number>((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard');
+    // A previous blocked versionchange can queue this probe without firing onblocked.
+    const timer = setTimeout(() => reject(new LegacyFenceError('旧库检查超时，请关闭旧版窗口及其他正在初始化的标签页后重试。')), 4000);
     let missing = false;
     request.onupgradeneeded = () => { missing = true; request.transaction!.abort(); };
-    request.onerror = () => missing ? resolve(0) : reject(request.error);
-    request.onsuccess = () => { const version = request.result.version; request.result.close(); resolve(version); };
+    request.onerror = () => { clearTimeout(timer); missing ? resolve(0) : reject(request.error); };
+    request.onsuccess = () => { clearTimeout(timer); const version = request.result.version; request.result.close(); resolve(version); };
   });
   if (!installed || installed >= 3) return;
   await new Promise<void>((resolve, reject) => {
     const request = indexedDB.open('hikari-study-dashboard', 3);
-    request.onupgradeneeded = () => { /* No store or record is altered. */ };
-    request.onsuccess = () => { request.result.close(); resolve(); };
-    request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
+    // blocked does not cancel an IndexedDB version change. Do not upgrade after reporting failure.
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      cancelled = true;
+      reject(new LegacyFenceError('旧库升级等待超时，请关闭旧版窗口及其他正在初始化的标签页后重试。'));
+    }, 4000);
+    request.onupgradeneeded = () => {
+      clearTimeout(timer);
+      if (cancelled) request.transaction!.abort();
+    };
+    request.onsuccess = () => { clearTimeout(timer); request.result.close(); resolve(); };
+    request.onerror = () => { clearTimeout(timer); reject(request.error); };
+    request.onblocked = () => {
+      clearTimeout(timer);
+      cancelled = true;
+      reject(new LegacyFenceError('请关闭旧版 Study / Academic 窗口后重新打开。旧数据尚未改变。'));
+    };
   });
 }

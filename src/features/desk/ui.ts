@@ -206,7 +206,11 @@ export async function prepareDesk(root: HTMLElement, content: HTMLElement) {
     if (detail) applySync(detail);
   });
 
-  await fenceLegacy();
+  try { await fenceLegacy(); }
+  catch (error) {
+    setStripState('!', '旧库检查未完成', error instanceof Error ? error.message : '请关闭旧版窗口后刷新。', true);
+    throw error;
+  }
   setStripState('◷', '正在读取云端数据…', '', false);
 
   client().auth.onAuthStateChange((event, session) => {

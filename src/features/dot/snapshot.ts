@@ -26,9 +26,10 @@ export interface Observation {
 
 // Keep the URL boundaries and token formats in sync with desk_private.dot_redact.
 // Start schemes at token boundaries so long plain notes are scanned once.
+export const DOT_REDACTION = '[链接或凭据已省略]';
 export const snapshotText = (text: string) => text.replace(
   /(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/|(?<![a-z0-9_])www[.])[^\s<>"'’”，。；）]+|(?<![a-z0-9_])(?:Bearer\s+[a-z0-9._~+/-]+=*|eyJ[a-z0-9_-]+[.][a-z0-9_-]+[.][a-z0-9_-]+|(?:sb_(?:secret|publishable)_|sk-|gh[pousr]_|github_pat_)[a-z0-9_-]+)/gi,
-  '[链接或凭据已省略]',
+  DOT_REDACTION,
 );
 
 // Mirror desk_private.dot_redact(jsonb) key preservation rules so client and server diff comparisons match.

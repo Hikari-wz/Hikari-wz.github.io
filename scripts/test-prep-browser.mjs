@@ -509,7 +509,7 @@ export async function testPrepBrowser({ browser, devices, base, login, database,
     await tablet.goto('/desk/data/');
     await synced(tablet);
     const backupEvent = tablet.waitForEvent('download');
-    await button(tablet, '导出完整云端备份').click();
+    await button(tablet, '导出云端业务备份').click();
     const backup = JSON.parse(await readFile(await (await backupEvent).path(), 'utf8'));
     assert.ok(backup.rows.some(item => item.kind === 'prepTasks' && item.payload?.done));
     assert.ok(backup.rows.some(item => item.kind === 'prepMaterials' && item.payload?.name === '合成资料（重命名）'));
