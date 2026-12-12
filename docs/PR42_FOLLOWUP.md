@@ -57,3 +57,9 @@ Dot 在本地回环 Chromium 与 PGlite 合成环境读取 24,344 字节规划�
 | P3 Study | `fb080aa` 在表单打开后将存储时区改为洛杉矶，事务拒绝此时属于未来的日期，记录数不变。计划视图在测试时钟跨日后自动计入到期记录。 | 有草稿或弹窗时推迟重绘以保留输入。 |
 
 本地通过 `npm run check`（97 文件无诊断）、`npm run build`、`python3 scripts/verify.py`（18 页、684 处引用）、`npm run test:content`、`npm run test:browser`（17 路径、5 种宽度）、`npm run test:study`、`npm run test:academic`、`npm run test:desk`、`npm run test:desk:postgres` 和 `node scripts/test-dot-proposals.mjs`。Desk 的 Node 测试 29 通过，未提供外部 Markdown 原件的 1 项跳过。浏览器覆盖跨端审批与拒绝、撤销、冲突重拟、回执丢失、退出和切号。未在本次提交上完成真实 Dot 跨周验收。上述为实施方自测，仍需独立复验。
+
+### d1a2025 后的复核与补测
+
+- `35c3c10` 在第二次清理事务中止后重开首次完整备份。恢复预览包含原始两组 UUID，未确认时没有写入本机队列。仅剩后序请求时按原顺序检查拒绝不匹配的备份，参阅恢复说明。
+- `dcdf59f` 在切换详情前清除旧内容。模拟旧预览缺少 before 数组时不残留批准按钮，拒绝仍可用。重新读取正常预览可继续审核。导入预览含空任务时不显示保存按钮。手册的复读、审核与测试登录统一由本人执行。
+- 重新运行 Astro 检查和带截图的完整 Desk 套件通过，外部原件用例仍跳过。另在 Study、Academic 代码相同的 d1a2025 用 `ACADEMIC_LEGACY_DIST` 和 `ACADEMIC_PRE_MOBILE_DIST` 指向 11a9d1a、ec8dbf2 构建，Academic 全套通过。覆盖旧标签被阻止写入、离线壳更新失败重试、IndexedDB 升级中止、原始备份和离线计时仅保存一次。以上均在 Chromium 合成环境完成。
