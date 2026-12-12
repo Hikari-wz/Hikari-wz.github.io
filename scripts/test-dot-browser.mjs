@@ -275,7 +275,9 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     assert.ok(freshOriginal.revision.snapshotId && freshOriginal.revision.snapshotId !== original.revision.snapshotId);
     // Preview an explicit merge into a new task without changing the user's data.
     const destination = crypto.randomUUID();
-    const sourceTask = freshOriginal.prep.tasks.find(t => t.id === 'rolling-target');
+    const sourceTask = freshOriginal.prep.tasks.find(t => t.id === 'rolling-backlog');
+    assert.ok(sourceTask && !sourceTask.done && sourceTask.disposition === 'active');
+    assert.ok(!freshOriginal.prep.tasks.some(t => t.mergedInto === sourceTask.id));
     await input.fill(JSON.stringify({...bundle.proposalTemplate, snapshotId:freshOriginal.revision.snapshotId,
       proposalId:crypto.randomUUID(),summary:'合成合并',operations:[
         {action:'create',taskId:destination,week:freshOriginal.targetWeek,courseId:sourceTask.courseId,title:'目标练习',reason:'新建'},
