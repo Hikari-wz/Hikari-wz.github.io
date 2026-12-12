@@ -14,7 +14,7 @@ export const nav = [
 ];
 
 export const categories = { travel: '旅行', photography: '摄影', life: '生活' } as const;
-export const topics = { cpp: 'C++ 与算法', math: '高等数学', languages: '英语与语言', computing: 'AI 与计算机' } as const;
+export const topics = { c: 'C 语言', cpp: 'C++ 与算法', math: '高等数学', languages: '英语与语言', computing: 'AI 与计算机' } as const;
 
 export const spaces = [
   { name: '学习', en: 'Learn', note: '学习笔记与题解', href: '/learn/', icon: 'book', color: 'sage' },
