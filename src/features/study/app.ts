@@ -219,8 +219,10 @@ async function saveForm(form: HTMLFormElement) {
       minutes: integer(fields, 'minutes'), quality: text('quality'), note: text('note'),
     };
     await commit(state => {
-      if (key) {
-        requireCurrent(state.sessions.find(item => item.id === key), original);
+      const existing = key ? state.sessions.find(item => item.id === key) : undefined;
+      if (key) requireCurrent(existing, original);
+      if (day > localClock(Date.now(), state.settings.timezone).day && day !== existing?.day) {
+        throw new Error('当前时区下学习日期晚于今天，请核对日期后重试。');
       }
       replace(state.sessions, item => item.id === record.id, record);
     }, '学习记录已保存。');
@@ -667,7 +669,7 @@ function updateClock() {
   const time = now();
   if (busy || container.querySelector('dialog[open]') || renderedMinute === `${time.day}:${time.minute}`) return;
   const dayChanged = !renderedMinute.startsWith(time.day + ':');
-  if (dayChanged && (active === 'records' || active === 'review')) {
+  if (dayChanged && (active === 'records' || active === 'review' || active === 'plan')) {
     // Keep the old rendered day while editing so a deferred tick can retry.
     if (draftForm?.isConnected || document.activeElement?.closest('form') ||
         (active === 'records' && sessionId)) return;
