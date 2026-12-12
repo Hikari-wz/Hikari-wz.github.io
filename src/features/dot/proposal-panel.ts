@@ -17,7 +17,16 @@ function fields(label: string, value: unknown) {
   return details;
 }
 const privateWarning = '摘要、理由、标题或备注含省略内容，或提案与预览不一致，无法核对原文。若原标题或备注已省略，请先在备考中心核对并手动修改，再重新规划。';
+const incompleteWarning = '预览数据不完整，无法核对调整。请重新读取提案或重新规划。';
 function showPreview(preview: ProposalPreview, snapshot: DotSnapshot | null, recorded?: Record<string, number>) {
+  // Older responses may lack lists used by this renderer. Keep rejection available.
+  if (!Array.isArray(preview?.items) || !preview.items.length ||
+      !preview.items.every(item => [item?.before, item?.after].every(tasks =>
+        Array.isArray(tasks) && tasks.every(task => typeof task?.id === 'string' && typeof task.title === 'string'))) ||
+      !Array.isArray(preview.load) || !preview.load.every(week => week?.before && week.after &&
+        Array.isArray(week.courses) && week.courses.every(course => course?.before && course.after &&
+          Array.isArray(course.tradeoffTaskIds))) ||
+      !Array.isArray(preview.risks) || !Array.isArray(preview.unknowns) || !Array.isArray(preview.groupOrders)) return null;
   const box = el('div');
   box.append(el('h3', preview.summary), el('p', '影响 ' + preview.affectedTaskCount + ' 项，保留 ' + preview.unchangedTaskCount + ' 项。'));
   const items = el('ol');
@@ -147,9 +156,10 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     await list();
   }
   function renderDetail(record: Awaited<ReturnType<typeof dot.read>>) {
+    const changes = showPreview(record.preview, current(), record.liveRecordedSchoolMinutes);
     detail.replaceChildren(el('h3',record.summary),el('p',statuses[record.status] + ' · ' + record.proposalId + ' · 版本 ' + record.version),
       el('p','原观察 ' + record.snapshotObservedAt + ' · 目标周 ' + record.targetWeek + (record.crossWeek ? ' · 已跨周复核' : '')),
-      showPreview(record.preview, current(), record.liveRecordedSchoolMinutes),fields('当前投入与审计记录',{
+      changes ?? el('p', incompleteWarning),fields('当前投入与审计记录',{
         创建账户:record.createdBy, 决定账户:record.decidedBy, 决定时间:record.decisionAt, 决定理由:record.decisionReason,
         执行时间:record.executedAt, 撤销理由:record.undoReason, 学习分钟:record.liveRecordedSchoolMinutes,
         执行回执:record.appliedResult, 撤销回执:record.undoneResult, 当前版本:record.currentTaskVersions,
@@ -159,7 +169,7 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     }
     if (!enabled || !record.dotWritesEnabled) return;
     const ids = { proposalId: record.proposalId as string, expectedVersion: record.version as number };
-    if (record.status === 'pending' && !record.stale) {
+    if (changes && record.status === 'pending' && !record.stale) {
       if (needsPrivateReview(record.request, record.preview)) detail.append(el('p', privateWarning));
       else detail.append(button('批准并执行整批调整','apply-proposal',async () => {
         if (confirm('确认批准并执行这份提案的全部任务调整？')) await submit({type:'apply',...ids});
@@ -200,6 +210,7 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     for (const row of page.proposals) {
       const li = el('li');
       li.append(button(statuses[row.status] + ' · ' + row.summary,'open-proposal',async () => {
+        detail.replaceChildren();
         const record = await dot.read('desk_dot_proposal',{proposal_id:row.proposalId});
         if (epoch === revision && bound() && record) renderDetail(record);
       }));
@@ -268,7 +279,9 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
         Object.fromEntries(redactDotValue(effects).tasks.map(task => [task.id,task]));
       if (!equal(effectsById(simulation.effects),effectsById(result.effects))) throw new Error('原快照模拟与云端业务差异不一致，请重新规划。');
     }
-    preview.append(showPreview(result.preview, current()));
+    const changes = showPreview(result.preview, current());
+    if (!changes) { preview.append(el('p', incompleteWarning)); return; }
+    preview.append(changes);
     if (needsPrivateReview(parsed.proposal, result.preview)) {
       preview.append(el('p', privateWarning + ' 此案不可保存。'));
       return;

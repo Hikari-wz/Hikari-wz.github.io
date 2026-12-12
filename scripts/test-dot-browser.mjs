@@ -289,6 +289,19 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     assert.match(await review.innerText(), /新标题 · 合成审核后标题/);
     assert.match(await review.innerText(), /原规划快照的负荷/);
     assert.match(await review.innerText(), /读取详情时校内已记 [0-9]+ 分钟/);
+    // Reopening a pending proposal from an older response must remove stale approval controls.
+    await second.route('**/rest/v1/rpc/desk_dot_proposal', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      delete json.preview.items[0].before;
+      await route.fulfill({response,json});
+    },{times:1});
+    await button(second,'open-proposal').click();
+    await review.filter({hasText:'预览数据不完整'}).waitFor();
+    assert.equal(await button(second,'apply-proposal').count(),0);
+    await button(second,'reject-proposal').waitFor();
+    await button(second,'open-proposal').click();
+    await button(second,'apply-proposal').waitFor();
     const sent = [];
     second.on('request',req => {
       if(req.url().endsWith('/desk_dot_command')) sent.push(req.postDataJSON().operation_id);
@@ -367,6 +380,15 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'不应生效的标题'},reason:'合成拒绝测试'}]};
     await input.fill(JSON.stringify(rejectProposal));
+    await first.route('**/rest/v1/rpc/desk_dot_preview', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.preview.items[0].after = [null];
+      await route.fulfill({response,json});
+    },{times:1});
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'预览数据不完整'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
     await button(first,'preview-proposal').click();
     await button(first,'save-proposal').click();
     await first.locator('[data-proposal-detail]').filter({hasText:'合成拒绝与复读恢复'}).waitFor();
