@@ -332,7 +332,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     assert.match(urlPreviewHtml, /\[链接或凭据已省略\]/);
     assert.doesNotMatch(urlPreviewHtml, /example\.test\/calc-notes-ch3|example\.test\/ref/);
     await input.fill(JSON.stringify({...urlProposal,proposalId:crypto.randomUUID(),
-      operations:[{action:'archive',taskId:'rolling-target',reason:'https://example.test/reason'}]}));
+      operations:[{action:'archive',taskId:sourceTask.id,reason:'https://example.test/reason'}]}));
     await button(first,'preview-proposal').click();
     await first.locator('[data-proposal-preview]').filter({hasText:'此案不可保存'}).waitFor();
     assert.equal(await button(first,'save-proposal').count(),0);

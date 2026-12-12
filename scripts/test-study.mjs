@@ -141,10 +141,14 @@ test('warnings use completed planned days, sample size and a genuine remaining b
 });
 
 test('future imported minutes remain editable but enter statistics only on their civil day', async () => {
-  const {recordsView, reviewView} = await import('../src/features/study/views.ts');
+  const {recordsView, reviewView, overview} = await import('../src/features/study/views.ts');
   const data = emptyData();
   data.sessions = [session('today',week,'school-0',20),session('tomorrow',shiftDay(week,1),'school-0',45)];
-  assert.equal(remainingAvailable(planFor(data, [60,60,0,0,0,0,0]),data.sessions,noon),100);
+  const plan = planFor(data, [60,60,0,0,0,0,0]);
+  assert.equal(remainingAvailable(plan,data.sessions,noon),100);
+  const todayOnly = {...data,sessions:data.sessions.slice(0,1)};
+  assert.deepEqual(guidance(data,noon,'review',plan),guidance(todayOnly,noon,'review',plan));
+  assert.equal(overview(data,noon),overview(todayOnly,noon));
   const filter = {week,track:'',subject:'',page:0};
   for (const now of [noon, {...noon,day:shiftDay(week,1)}]) {
     const html = recordsView(data,now,filter);
