@@ -16,7 +16,7 @@ function fields(label: string, value: unknown) {
   details.append(el('summary', label), el('pre', JSON.stringify(value,null,2)));
   return details;
 }
-const privateWarning = '摘要、理由、标题或备注含省略内容，或提案与预览不一致，无法核对原文。请移除私密内容后重新规划。';
+const privateWarning = '摘要、理由、标题或备注含省略内容，或提案与预览不一致，无法核对原文。若原标题或备注已省略，请先在备考中心核对并手动修改，再重新规划。';
 function showPreview(preview: ProposalPreview, snapshot: DotSnapshot | null, recorded?: Record<string, number>) {
   const box = el('div');
   box.append(el('h3', preview.summary), el('p', '影响 ' + preview.affectedTaskCount + ' 项，保留 ' + preview.unchangedTaskCount + ' 项。'));
@@ -109,11 +109,16 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     const seq = ++actionSeq;
     const epoch = revision;
     busy = true;
-    root.setAttribute('aria-busy','true');
+    controls.setAttribute('aria-busy','true');
+    detail.setAttribute('aria-busy','true');
     let failure: unknown;
     try { await task(); }
     catch (error) { failure = error; }
-    finally { busy = false; root.removeAttribute('aria-busy'); }
+    finally {
+      busy = false;
+      controls.removeAttribute('aria-busy');
+      detail.removeAttribute('aria-busy');
+    }
     if (failure !== undefined && seq === actionSeq && epoch === revision && bound()) {
       feedback.textContent = failure instanceof Error ? failure.message : '读取失败，请重试。';
       void syncPending(false, seq, epoch).catch(() => {});

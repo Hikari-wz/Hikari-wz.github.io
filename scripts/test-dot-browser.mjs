@@ -112,6 +112,31 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await target.dispatchEvent('change');
     for (const action of ['copy','download']) assert.equal(await button(first,action).isEnabled(),true);
     assert.equal(await button(first,'handoff').isEnabled(),true);
+    // Capture the real URLs and delay without shortening their lifetime.
+    await first.evaluate(() => {
+      const create = URL.createObjectURL, revoke = URL.revokeObjectURL, schedule = window.setTimeout;
+      const active = new Set();
+      const delays = [];
+      let scheduled = false;
+      URL.createObjectURL = blob => {
+        const url = create(blob);
+        active.add(url);
+        scheduled = true;
+        return url;
+      };
+      URL.revokeObjectURL = url => {
+        active.delete(url);
+        sessionStorage.setItem('dot-test-active',String(active.size));
+        revoke(url);
+      };
+      window.setTimeout = (fn,ms,...args) => {
+        if (scheduled) { delays.push(ms); scheduled = false; }
+        return schedule(fn,ms,...args);
+      };
+      window.downloadProbe = async () => ({
+        delays, readable:await Promise.all([...active].map(async url => (await fetch(url)).ok)),
+      });
+    });
     const fileDownload = first.waitForEvent('download');
     await button(first,'handoff').click();
     const bundle = JSON.parse(await readFile(await (await fileDownload).path(),'utf8'));
@@ -137,6 +162,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const capture = first.waitForEvent('download');
     await button(first,'download').click();
     assert.deepEqual(JSON.parse(await readFile(await (await capture).path(),'utf8')),original);
+    assert.deepEqual(await first.evaluate(() => window.downloadProbe()),{delays:[30000,30000],readable:[true,true]});
     await first.evaluate(() => Object.defineProperty(navigator, 'clipboard',{ configurable:true,
       value:{writeText:async text => { sessionStorage.setItem('synthetic-copy',text); }} }));
     await button(first,'copy').click();
@@ -171,6 +197,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await button(first,'view-original').click();
     await first.reload();
     await ready(first);
+    assert.equal(await first.evaluate(() => sessionStorage.getItem('dot-test-active')),'0');
     assert.ok(await button(first,'handoff').isHidden());
     assert.match(await first.locator('[data-dot-binding]').innerText(),new RegExp(original.revision.snapshotId));
     assert.equal((await json(first)).revision.snapshotId,null);
@@ -481,6 +508,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     }, {times:1});
     await button(first,'list-proposals').click();
     await busyListHit;
+    assert.equal(await first.locator('[data-delivery-state]').evaluate(el => !!el.closest('[aria-busy=true]')),false);
     await fileInput.setInputFiles({name:'during-busy.json',mimeType:'application/json',buffer:Buffer.from('{"ignored":true}')});
     await first.locator('[data-delivery-state]').filter({hasText:'当前操作尚未完成'}).waitFor();
     assert.equal(await fileInput.evaluate(el => el.value), '');

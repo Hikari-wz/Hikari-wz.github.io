@@ -101,7 +101,7 @@ async function mount(root: HTMLElement) {
     link.href = url;
     link.download = name + '.json';
     link.click();
-    window.setTimeout(() => { URL.revokeObjectURL(url); urls.delete(url); }, 1000);
+    window.setTimeout(() => { if (urls.delete(url)) URL.revokeObjectURL(url); }, 30_000);
   }
   function showBinding() {
     bindingHost.replaceChildren();
