@@ -433,7 +433,7 @@ try {
     { id: 'c1-done', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '已完成历史项', notes: '', done: true, position: 1 },
     { id: 'c1-collide', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '同位未完成项', notes: '', done: false, position: 1 },
     { id: 'c1-other', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '兄弟无冲突项', notes: '', done: false, position: 2 },
-    { id: 'merge-src', courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '合并来源', notes: '', done: false, position: 0 },
+    { id: 'merge-src', courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '合并来源', notes: 'https://example.test/old', done: false, position: 0 },
     { id: legacyUpperUuid, courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '既有大写UUID项', notes: '', done: false, position: 1 },
   ];
   await begin(a, reviewUser);
@@ -494,6 +494,12 @@ try {
 
   // PG-4b uppercase UUID create + merge.targetTaskId + legacy uppercase UUID edit & undo
   const pgFreshObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  for (const operation of [edit(legacyUpperUuid, 'https://example.test/new'),
+    {action:'edit',taskId:'merge-src',fields:{notes:'清空原链接'},reason:'旧值隐藏'}]) {
+    await a.query('savepoint review_guard');
+    await assert.rejects(save(a,pgFreshObs,[operation]),{code:'22023',detail:'DOT_PRIVATE_REVIEW_REQUIRED'});
+    await a.query('rollback to savepoint review_guard');
+  }
   const pgUpperNew = randomUUID().toUpperCase();
   const pg4Apply = await save(a, pgFreshObs, [
     { action: 'create', taskId: pgUpperNew, courseId: 'school-0', week: pgTargetWeek, title: 'PG-4b新建', estimateMinutes: 30, reason: '新建' },

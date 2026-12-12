@@ -7,7 +7,7 @@ import {
 } from '../prep/model.ts';
 import { targetsOf } from '../study/statistics.ts';
 import { localClock, monday, shiftDay, startOfDay, validDay } from '../study/time.ts';
-import { snapshotText } from './snapshot.ts';
+import { DOT_REDACTION, snapshotText } from './snapshot.ts';
 
 export const DOT_PROPOSAL_MAX_BYTES = 256 * 1024;
 export const DOT_PROPOSAL_MAX_OPERATIONS = 100;
@@ -1438,6 +1438,6 @@ export function needsPrivateReview(request: CanonicalProposal, preview: Proposal
     if (op.action !== 'edit' && op.action !== 'create') return false;
     const fields = op.action === 'edit' ? op.fields : op;
     return (['title', 'notes'] as const).some(key => Object.hasOwn(fields, key) &&
-      [...item.before, ...item.after].some(task => task[key]?.includes('[链接或凭据已省略]')));
+      [...item.before, ...item.after].some(task => task[key]?.includes(DOT_REDACTION)));
   });
 }
