@@ -521,6 +521,7 @@ try {
     return {legacy:cache.pending,commands:[dependent]};
   }, userA);
   const savedNames = new Set();
+  let completeFile;
   for (const failV2 of [true,false]) {
     const commands = 'hikari-desk-commands-v2', cache = 'hikari-desk-cloud-v1';
     await a.evaluate(name => { window.failDb = name; }, failV2 ? commands : cache);
@@ -528,6 +529,7 @@ try {
     await a.locator('[data-discard]').click();
     const file = await download;
     savedNames.add(file.suggestedFilename());
+    completeFile ??= await file.path();
     const backup = JSON.parse(await readFile(await file.path(),'utf8'));
     assert.deepEqual(backup.cache.pending,seed.legacy);
     assert.deepEqual(backup.commands.pending,seed.commands);
@@ -537,6 +539,12 @@ try {
     });
   }
   assert.equal(savedNames.size,2);
+  await a.locator('[data-source]').setInputFiles(completeFile);
+  await a.getByRole('heading',{name:'待同步请求恢复预览'}).waitFor();
+  for (const operation of [...seed.legacy,...seed.commands]) {
+    await a.locator('summary').filter({hasText:operation.id}).waitFor();
+  }
+  assert.deepEqual(await a.evaluate(() => window.queueProbe()),{legacy:seed.legacy,commands:[],trace:[]});
   await a.evaluate(() => window.releaseProbe());
   console.log('Discard writes v2 first, preserves the v1 prefix on abort and keeps distinct recovery files.');
   const outboxDownload=a.waitForEvent('download');await a.getByRole('button',{name:'导出并放弃待同步修改'}).click();
