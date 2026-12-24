@@ -1,5 +1,5 @@
 ---
-import { nav, site } from '@/data/site';
+import { nav, networkLink, site } from '@/data/site';
 import ThemeControl from './ThemeControl.astro';
 import Icon from './Icon.astro';
 const path = Astro.url.pathname;
@@ -8,11 +8,19 @@ const active = (href: string) => href === '/' ? path === '/' : path.startsWith(h
 <header class="header">
   <div class="wrap header-inner">
     <a class="brand" href="/" lang="en"><img alt="" src="/mark.svg" width="32" height="32" />{site.name}</a>
-    <nav aria-label="主导航" class="desktop-nav">{nav.map(link => <a href={link.href} aria-current={active(link.href) ? (path === link.href ? 'page' : 'location') : undefined}>{link.label}</a>)}</nav>
+    <nav aria-label="主导航" class="desktop-nav">
+      {nav.map(link => <a href={link.href} aria-current={active(link.href) ? (path === link.href ? 'page' : 'location') : undefined}>{link.label}</a>)}
+      <span class="nav-divider" aria-hidden="true"></span>
+      <a class="nav-external" href={networkLink.href} target="_blank" rel="noopener noreferrer" lang={networkLink.lang} title={networkLink.title}>{networkLink.label}<Icon name="diagonal" size={13} /></a>
+    </nav>
     <div class="header-tools"><ThemeControl />
       <details class="mobile-menu">
         <summary aria-label="导航菜单"><Icon name="menu" /></summary>
-        <nav aria-label="移动导航">{nav.map(link => <a href={link.href} aria-current={active(link.href) ? (path === link.href ? 'page' : 'location') : undefined}>{link.label}</a>)}</nav>
+        <nav aria-label="移动导航">
+          {nav.map(link => <a href={link.href} aria-current={active(link.href) ? (path === link.href ? 'page' : 'location') : undefined}>{link.label}</a>)}
+          <span class="nav-divider" aria-hidden="true"></span>
+          <a class="nav-external" href={networkLink.href} target="_blank" rel="noopener noreferrer" lang={networkLink.lang} title={networkLink.title}>{networkLink.label}<Icon name="diagonal" size={14} /></a>
+        </nav>
       </details>
     </div>
   </div>
@@ -25,4 +33,5 @@ const active = (href: string) => href === '/' ? path === '/' : path.startsWith(h
   menu.addEventListener('keydown', e => {
     if (e.key === 'Escape') { menu.open = false; menu.querySelector('summary')?.focus(); }
   });
+  menu.querySelector('.nav-external')?.addEventListener('click', () => { menu.open = false; });
 </script>
