@@ -85,12 +85,41 @@ try {
   await page.emulateMedia({ colorScheme: 'dark' });
   assert.equal(await background(), dark);
 
+  const desktopNav = page.getByRole('navigation', { name: '主导航' });
+  for (const width of [768, 1280, 1440]) {
+    await page.setViewportSize({ width, height: 850 });
+    await page.goto('/');
+    const network = desktopNav.getByRole('link', { name: 'Network' });
+    assert.equal(await network.isVisible(), true);
+    assert.equal(await network.getAttribute('href'), 'https://network.hikari.wang');
+    assert.equal(await network.getAttribute('target'), '_blank');
+    assert.equal(await network.getAttribute('rel'), 'noopener noreferrer');
+    const aligned = await desktopNav.evaluate(nav => {
+      const links = [...nav.querySelectorAll('a')].map(el => el.getBoundingClientRect());
+      const top = links[0].top;
+      return links.every(rect => Math.abs(rect.top - top) <= 2 && rect.height <= 36)
+        && document.documentElement.scrollWidth <= document.documentElement.clientWidth;
+    });
+    assert.equal(aligned, true, 'Desktop nav must stay single-line without overflow at ' + width + 'px');
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await page.locator('.mobile-menu summary').click();
+  const mobileNetwork = mobileNav.getByRole('link', { name: 'Network' });
+  assert.equal(await mobileNetwork.isVisible(), true);
+  assert.equal(await mobileNetwork.getAttribute('href'), 'https://network.hikari.wang');
+  assert.equal(await mobileNetwork.getAttribute('target'), '_blank');
+  assert.equal(await mobileNetwork.getAttribute('rel'), 'noopener noreferrer');
+  assert.ok((await mobileNetwork.boundingBox()).height >= 44, 'Mobile Network touch target must be at least 44px');
+  await page.keyboard.press('Escape');
+
   assert.equal((await page.goto('/missing-for-ci/')).status(), 404);
   assert.equal(await page.locator('meta[name="robots"]').getAttribute('content'), 'noindex');
   await page.getByRole('link', { name: '返回首页' }).click();
   assert.equal(new URL(page.url()).pathname, '/');
   assert.deepEqual(errors, []);
-  console.log('Verified ' + routes.length + ' routes at five widths, keyboard navigation, theme persistence, system theme and 404.');
+  console.log('Verified ' + routes.length + ' routes at five widths, keyboard navigation, external Network entry, theme persistence, system theme and 404.');
 } finally {
   await browser?.close();
   await server.stop();
