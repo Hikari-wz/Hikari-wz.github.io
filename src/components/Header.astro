@@ -7,7 +7,18 @@ const active = (href: string) => href === '/' ? path === '/' : path.startsWith(h
 ---
 <header class="header">
   <div class="wrap header-inner">
-    <a class="brand" href="/" lang="en"><img alt="" src="/mark.svg" width="32" height="32" />{site.name}</a>
+    <a class="brand" href="/" lang="en" aria-label={site.name}>
+      <svg viewBox="0 0 478 100" width="120" height="25" aria-hidden="true" focusable="false">
+        <path fill="currentColor" fill-rule="evenodd" d="M0 0H11V42H65V0H76V100H65V52H11V100H0ZM115 0H126V100H115ZM165 0H176V100H165Z"/>
+        <path fill="currentColor" d="M175 47.4L222.4 0H238L175 63Z"/>
+        <path fill="currentColor" d="M182.5 40.8H195.9L236.7 100H223.3Z"/>
+        <path fill="currentColor" d="M246 100L290 0H300L344 100H332L295 15.9L258 100Z"/>
+        <path fill="currentColor" d="M366 0H377V100H366Z"/>
+        <path fill="currentColor" fill-rule="evenodd" d="M366 0H403C422 0 434 11 434 27.5S422 55 403 55H366ZM377 10V45H403C415 45 423 38 423 27.5S415 10 403 10Z"/>
+        <path fill="currentColor" d="M394.6 50H407.5L438 100H425ZM467 0H478V100H467Z"/>
+        <path fill="#C67231" d="M274.215 100A22 22 0 1 1 315.785 100Z"/>
+      </svg>
+    </a>
     <nav aria-label="主导航" class="desktop-nav">
       {nav.map(link => <a href={link.href} aria-current={active(link.href) ? (path === link.href ? 'page' : 'location') : undefined}>{link.label}</a>)}
       <span class="nav-divider" aria-hidden="true"></span>
@@ -18,7 +29,6 @@ const active = (href: string) => href === '/' ? path === '/' : path.startsWith(h
         <summary aria-label="导航菜单"><Icon name="menu" /></summary>
         <nav aria-label="移动导航">
           {nav.map(link => <a href={link.href} aria-current={active(link.href) ? (path === link.href ? 'page' : 'location') : undefined}>{link.label}</a>)}
-          <span class="nav-divider" aria-hidden="true"></span>
           <a class="nav-external" href={networkLink.href} target="_blank" rel="noopener noreferrer" lang={networkLink.lang} title={networkLink.title}>{networkLink.label}<Icon name="diagonal" size={14} /></a>
         </nav>
       </details>
