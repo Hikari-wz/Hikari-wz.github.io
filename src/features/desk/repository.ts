@@ -438,14 +438,27 @@ export async function discardPending(expected: Awaited<ReturnType<typeof outboxB
   await exclusive(user, async () => {
     const cache = await cacheRead(user);
     const queue = await commandsRead(user);
-    if (user !== expected.accountId || !equal(cache.pending, expected.cache.pending) ||
+    if (user !== expected.accountId || await owner() !== user || !equal(cache.pending, expected.cache.pending) ||
         !equal(queue.pending, expected.commands.pending)) {
       throw new Error('队列在下载后发生变化，已保留全部请求，请重新导出核对。');
     }
-    cache.pending = []; delete cache.conflict;
-    await cacheWrite(user, cache);
-    queue.pending = []; delete queue.conflict;
-    await commandsWrite(user, queue);
+    // Reverse restore order: never leave dependent commands without their prefix.
+    const hadCommands = queue.pending.length > 0;
+    if (hadCommands || queue.conflict) {
+      queue.pending = []; delete queue.conflict;
+      try { await commandsWrite(user, queue); }
+      catch { throw new Error('未能清除 v2 命令，两个队列均未改变。请保留刚下载的备份。'); }
+    }
+    if (cache.pending.length || cache.conflict) {
+      cache.pending = []; delete cache.conflict;
+      try {
+        if (await owner() !== user) throw new Error('账户已改变。');
+        await cacheWrite(user, cache);
+      } catch {
+        throw new Error((hadCommands ? 'v2 命令已清除，' : '') +
+          'v1 队列仍保留，后续可能同步。请保留首次下载的完整备份，核对云端和本机队列后再恢复。');
+      }
+    }
   });
   announce();
 }

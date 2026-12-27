@@ -34,6 +34,45 @@ try {
   await installDeskSchema(sql => observer.query(sql));
   await observer.query(await readFile('supabase/tests/rls_rollback.sql', 'utf8'));
   console.log('SQL rollback suite passed on real PostgreSQL.');
+  // Inspect effective grants after all migrations, including inherited PUBLIC privileges.
+  const tables = (await observer.query(`
+    select n.nspname || '.' || c.relname as name, c.relrowsecurity as rls,
+      has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') as anonymous,
+      has_table_privilege('authenticated', c.oid, 'SELECT') as readable,
+      has_table_privilege('authenticated', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') as writable
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relkind in ('r','p') and (n.nspname = 'desk_private'
+      or (n.nspname = 'public' and left(c.relname,5) = 'desk_'))`)).rows;
+  for (const name of ['public.desk_entities','public.desk_operations','desk_private.prep_receipts',
+    'desk_private.prep_coverage','desk_private.prep_events','desk_private.dot_snapshots','desk_private.prep_proposals']) {
+    assert.ok(tables.some(table => table.name === name), name);
+  }
+  for (const table of tables) {
+    assert.equal(table.rls, true, table.name);
+    assert.equal(table.anonymous, false, table.name);
+    assert.equal(table.writable, false, table.name);
+    assert.equal(table.readable, table.name === 'public.desk_entities', table.name);
+  }
+  const functions = (await observer.query(`
+    select p.oid::regprocedure::text as name, n.nspname, p.proname, p.prosecdef, p.proconfig,
+      has_function_privilege('anon',p.oid,'EXECUTE') as anonymous,
+      has_function_privilege('authenticated',p.oid,'EXECUTE') as authenticated
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'desk_private' or (n.nspname = 'public' and left(p.proname,5) = 'desk_')`)).rows;
+  const definers = functions.filter(fn => fn.prosecdef);
+  assert.ok(definers.some(fn => fn.proname === 'desk_dot_command'));
+  for (const fn of definers) {
+    assert.equal(fn.nspname, 'desk_private', fn.name);
+    assert.ok(fn.proconfig?.includes('search_path=""'), fn.name);
+  }
+  for (const fn of functions) assert.equal(fn.anonymous, false, fn.name);
+  for (const name of ['require_reviewable_dot_text','set_dot_proposal_writes','enable_rolling_prep']) {
+    const restricted = functions.filter(fn => fn.proname === name);
+    assert.ok(restricted.length, name);
+    for (const fn of restricted) assert.equal(fn.authenticated, false, fn.name);
+  }
+  console.log('Desk grants and RLS verified on %d tables, %d functions and %d definers.',
+    tables.length, functions.length, definers.length);
   const boundary = (await observer.query(`
     select desk_private.prep_day_start(date '2027-01-04','Asia/Shanghai') as new_year,
       extract(epoch from desk_private.prep_day_start(date '2027-03-15','America/New_York')
@@ -433,7 +472,7 @@ try {
     { id: 'c1-done', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '已完成历史项', notes: '', done: true, position: 1 },
     { id: 'c1-collide', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '同位未完成项', notes: '', done: false, position: 1 },
     { id: 'c1-other', courseId: 'school-1', termId: reviewFixture.term.id, week: pgTargetWeek, title: '兄弟无冲突项', notes: '', done: false, position: 2 },
-    { id: 'merge-src', courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '合并来源', notes: '', done: false, position: 0 },
+    { id: 'merge-src', courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '合并来源', notes: 'https://example.test/old', done: false, position: 0 },
     { id: legacyUpperUuid, courseId: 'school-0', termId: reviewFixture.term.id, week: pgTargetWeek, title: '既有大写UUID项', notes: '', done: false, position: 1 },
   ];
   await begin(a, reviewUser);
@@ -494,6 +533,14 @@ try {
 
   // PG-4b uppercase UUID create + merge.targetTaskId + legacy uppercase UUID edit & undo
   const pgFreshObs = (await a.query('select public.desk_dot_read($1,$2,true) as obs', [reviewFixture.term.id, pgTargetWeek])).rows[0].obs;
+  for (const operation of [edit(legacyUpperUuid, 'https://example.test/new'),
+    {action:'archive',taskId:'merge-src',reason:'https://example.test/archive'},
+    {action:'merge',taskId:'merge-src',targetTaskId:legacyUpperUuid,reason:'[链接或凭据已省略]'},
+    {action:'edit',taskId:'merge-src',fields:{notes:'清空原链接'},reason:'旧值隐藏'}]) {
+    await a.query('savepoint review_guard');
+    await assert.rejects(save(a,pgFreshObs,[operation]),{code:'22023',detail:'DOT_PRIVATE_REVIEW_REQUIRED'});
+    await a.query('rollback to savepoint review_guard');
+  }
   const pgUpperNew = randomUUID().toUpperCase();
   const pg4Apply = await save(a, pgFreshObs, [
     { action: 'create', taskId: pgUpperNew, courseId: 'school-0', week: pgTargetWeek, title: 'PG-4b新建', estimateMinutes: 30, reason: '新建' },

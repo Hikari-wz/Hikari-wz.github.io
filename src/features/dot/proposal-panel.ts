@@ -1,8 +1,8 @@
 import type { CloudRepository } from '../desk/repository.ts';
 import { equal, materialize } from '../desk/entities.ts';
-import { redactDotValue, type Binding, type Observation } from './snapshot.ts';
+import { redactDotValue, type Binding, type DotSnapshot, type Observation } from './snapshot.ts';
 import type { DotCommand } from './commands.ts';
-import { DOT_PROPOSAL_MAX_BYTES, simulateDotProposal, validateProposalEnvelope, type ProposalPreview } from './proposal.ts';
+import { DOT_PROPOSAL_MAX_BYTES, simulateDotProposal, validateProposalEnvelope, needsPrivateReview, type ProposalPreview } from './proposal.ts';
 
 const statuses: Record<string,string> = { pending: '待审核', rejected: '已拒绝', applied: '已执行', undone: '已撤销' };
 const actions = { reschedule:'改期', create:'新增', edit:'编辑', merge:'合并', archive:'归档', reorder:'排序' };
@@ -16,19 +16,59 @@ function fields(label: string, value: unknown) {
   details.append(el('summary', label), el('pre', JSON.stringify(value,null,2)));
   return details;
 }
-function showPreview(preview: ProposalPreview) {
+const privateWarning = '摘要、理由、标题或备注含省略内容，或提案与预览不一致，无法核对原文。若原标题或备注已省略，请先在备考中心核对并手动修改，再重新规划。';
+const incompleteWarning = '预览数据不完整，无法核对调整。请重新读取提案或重新规划。';
+function showPreview(preview: ProposalPreview, snapshot: DotSnapshot | null, recorded?: Record<string, number>) {
+  // Older responses may lack lists used by this renderer. Keep rejection available.
+  if (!Array.isArray(preview?.items) || !preview.items.length ||
+      !preview.items.every(item => [item?.before, item?.after].every(tasks =>
+        Array.isArray(tasks) && tasks.every(task => typeof task?.id === 'string' && typeof task.title === 'string'))) ||
+      !Array.isArray(preview.load) || !preview.load.every(week => week?.before && week.after &&
+        Array.isArray(week.courses) && week.courses.every(course => course?.before && course.after &&
+          Array.isArray(course.tradeoffTaskIds))) ||
+      !Array.isArray(preview.risks) || !Array.isArray(preview.unknowns) || !Array.isArray(preview.groupOrders)) return null;
   const box = el('div');
   box.append(el('h3', preview.summary), el('p', '影响 ' + preview.affectedTaskCount + ' 项，保留 ' + preview.unchangedTaskCount + ' 项。'));
   const items = el('ol');
+  const titles = new Map(preview.items.flatMap(entry => entry.after).map(task => [task.id,task.title]));
   for (const item of preview.items) {
-    const row = el('li', actions[item.action] + ' · ' + item.taskIds.join('、') + ' · ' + item.reason);
+    const row = el('li');
+    row.append(el('strong', actions[item.action] + ' · ' + item.courseId), el('p', '理由 · ' + item.reason));
+    const originals = new Map(item.before.map(task => [task.id, task]));
+    for (const task of item.after) {
+      const old = originals.get(task.id);
+      const heading = el('p');
+      heading.append(el('bdi', old?.title ?? task.title), el('small', ' · ' + task.week + ' · ' + task.id));
+      row.append(heading);
+      if (old && old.title !== task.title) row.append(el('p', '新标题 · ' + task.title));
+      if ((old?.notes ?? '') !== (task.notes ?? '')) {
+        row.append(el('p', '原备注 · ' + (old?.notes || '无')), el('p', '新备注 · ' + (task.notes || '无')));
+      }
+      if (!old || old.estimateMinutes !== task.estimateMinutes) {
+        const minutes = (n?: number) => n == null ? '未估' : n + ' 分钟';
+        row.append(el('p', '估时 · ' + (old ? minutes(old.estimateMinutes) + ' → ' : '') + minutes(task.estimateMinutes)));
+      }
+
+      if (old && old.position !== task.position) row.append(el('p', '排序值 · ' + old.position + ' → ' + task.position));
+    }
+    if (item.action === 'merge') {
+      const id = item.targetTaskId!;
+      const title = titles.get(id);
+      const currentTitle = snapshot?.termId === preview.termId
+        ? snapshot.prep.tasks.find(task => task.id === id && task.courseId === item.courseId)?.title : null;
+      const label = title || (currentTitle ? '当前快照标题「' + currentTitle + '」' : '');
+      row.append(el('p', '并入 ' + (label ? label + ' · ' : '') + id + '，来源退出待办，备注和估时不会自动合并。'));
+    }
+    if (item.action === 'archive') row.append(el('p', '归档后退出待办，保留历史。'));
     if (item.classification) row.append(el('p',(item.classification === 'carryover' ? '结转' : '延期') +
       ' · ' + item.fromWeek + ' → ' + item.toWeek + ' · 生效周 ' + item.effectiveWeek));
     row.append(fields('调整前后', {调整前:item.before, 调整后:item.after}));
     items.append(row);
   }
   box.append(items);
+  box.append(el('h4','原规划快照的负荷与预算'));
   for (const week of preview.load) {
+    if (recorded?.[week.week] != null) box.append(el('p', week.week + ' · 读取详情时校内已记 ' + recorded[week.week] + ' 分钟'));
     const load = el('details');
     load.append(el('summary','各课程估时与预算'));
     for (const course of week.courses) {
@@ -45,7 +85,7 @@ function showPreview(preview: ProposalPreview) {
   return box;
 }
 export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
-  binding: () => Binding | false | undefined, observation: () => Observation | null, refresh: () => Promise<void>) {
+  binding: () => Binding | false | undefined, observation: () => Observation | null, refresh: () => Promise<void>, current: () => DotSnapshot | null) {
   const find = <T extends HTMLElement>(selector:string) => root.querySelector<T>(selector)!;
   const state = find('[data-plan-state]');
   const controls = find<HTMLFieldSetElement>('[data-plan-controls]');
@@ -78,10 +118,16 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     const seq = ++actionSeq;
     const epoch = revision;
     busy = true;
+    controls.setAttribute('aria-busy','true');
+    detail.setAttribute('aria-busy','true');
     let failure: unknown;
     try { await task(); }
     catch (error) { failure = error; }
-    finally { busy = false; }
+    finally {
+      busy = false;
+      controls.removeAttribute('aria-busy');
+      detail.removeAttribute('aria-busy');
+    }
     if (failure !== undefined && seq === actionSeq && epoch === revision && bound()) {
       feedback.textContent = failure instanceof Error ? failure.message : '读取失败，请重试。';
       void syncPending(false, seq, epoch).catch(() => {});
@@ -110,9 +156,10 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     await list();
   }
   function renderDetail(record: Awaited<ReturnType<typeof dot.read>>) {
+    const changes = showPreview(record.preview, current(), record.liveRecordedSchoolMinutes);
     detail.replaceChildren(el('h3',record.summary),el('p',statuses[record.status] + ' · ' + record.proposalId + ' · 版本 ' + record.version),
       el('p','原观察 ' + record.snapshotObservedAt + ' · 目标周 ' + record.targetWeek + (record.crossWeek ? ' · 已跨周复核' : '')),
-      showPreview(record.preview),fields('当前投入与审计记录',{
+      changes ?? el('p', incompleteWarning),fields('当前投入与审计记录',{
         创建账户:record.createdBy, 决定账户:record.decidedBy, 决定时间:record.decisionAt, 决定理由:record.decisionReason,
         执行时间:record.executedAt, 撤销理由:record.undoReason, 学习分钟:record.liveRecordedSchoolMinutes,
         执行回执:record.appliedResult, 撤销回执:record.undoneResult, 当前版本:record.currentTaskVersions,
@@ -122,8 +169,9 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     }
     if (!enabled || !record.dotWritesEnabled) return;
     const ids = { proposalId: record.proposalId as string, expectedVersion: record.version as number };
-    if (record.status === 'pending' && !record.stale) {
-      detail.append(button('批准并执行整批调整','apply-proposal',async () => {
+    if (changes && record.status === 'pending' && !record.stale) {
+      if (needsPrivateReview(record.request, record.preview)) detail.append(el('p', privateWarning));
+      else detail.append(button('批准并执行整批调整','apply-proposal',async () => {
         if (confirm('确认批准并执行这份提案的全部任务调整？')) await submit({type:'apply',...ids});
       }));
     }
@@ -162,6 +210,7 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
     for (const row of page.proposals) {
       const li = el('li');
       li.append(button(statuses[row.status] + ' · ' + row.summary,'open-proposal',async () => {
+        detail.replaceChildren();
         const record = await dot.read('desk_dot_proposal',{proposal_id:row.proposalId});
         if (epoch === revision && bound() && record) renderDetail(record);
       }));
@@ -230,7 +279,13 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
         Object.fromEntries(redactDotValue(effects).tasks.map(task => [task.id,task]));
       if (!equal(effectsById(simulation.effects),effectsById(result.effects))) throw new Error('原快照模拟与云端业务差异不一致，请重新规划。');
     }
-    preview.append(showPreview(result.preview));
+    const changes = showPreview(result.preview, current());
+    if (!changes) { preview.append(el('p', incompleteWarning)); return; }
+    preview.append(changes);
+    if (needsPrivateReview(parsed.proposal, result.preview)) {
+      preview.append(el('p', privateWarning + ' 此案不可保存。'));
+      return;
+    }
     if (enabled && result.dotWritesEnabled) preview.append(button('保存为云端待审核提案','save-proposal',async () => {
       if (epoch !== revision || input !== raw.value) throw new Error('输入或观察已改变，请重新预览。');
       await submit({type:'save',proposalJson:input,expectedEffects:result.effects});
@@ -244,7 +299,7 @@ export function proposalPanel(root: HTMLElement, dot: CloudRepository['dot'],
       controls.hidden = value !== true;
       listButton.hidden = value === undefined;
       preview.replaceChildren(); history.replaceChildren(); detail.replaceChildren();
-      state.textContent = value === true ? '共用登录账户。保存后由所有者审核，批准时整批执行。' :
+      state.textContent = value === true ? '请本人审核。共用登录会话具备相同权限，请勿向助手提供账号或会话。保存不会改动任务，批准时整批执行。' :
         value === false ? '提案写入已暂停，可读取操作历史。' : '当前云端状态尚未确认或数据库尚未支持提案。';
       void syncPending(true, actionSeq, revision).catch(() => {});
     },

@@ -88,6 +88,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     const unbound = await json(first);
     assert.equal(unbound.revision.snapshotId,null);
     assert.equal(unbound.schemaVersion,1);
+    assert.equal(await button(first,'handoff').isVisible(),false);
     assert.equal(unbound.sync.state,'verified');
     assert.equal(unbound.sync.confirmedAt,unbound.generatedAt);
     await button(first,'bind').focus();
@@ -95,12 +96,73 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await first.locator('[data-dot-binding]').filter({hasText:'原规划基线'}).waitFor();
     const original = await json(first);
     assert.ok(original.revision.snapshotId);
+    const terms = first.locator('[data-dot-controls] select[name=term]');
+    await terms.evaluate(select => {
+      select.add(new Option('合成其他学期','other-term'));
+      select.value = 'other-term';
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    for (const action of ['handoff','copy','download']) assert.equal(await button(first,action).isEnabled(),false);
+    await terms.selectOption(original.termId);
+    const target = first.locator('[data-dot-controls] input[name=target]');
+    await target.fill('');
+    assert.equal(await button(first,'handoff').isEnabled(),false);
+    for (const action of ['copy','download']) assert.equal(await button(first,action).isEnabled(),false);
+    await target.fill(original.targetWeek);
+    await target.dispatchEvent('change');
+    for (const action of ['copy','download']) assert.equal(await button(first,action).isEnabled(),true);
+    assert.equal(await button(first,'handoff').isEnabled(),true);
+    // Capture the real URLs and delay without shortening their lifetime.
+    await first.evaluate(() => {
+      const create = URL.createObjectURL, revoke = URL.revokeObjectURL, schedule = window.setTimeout;
+      const active = new Set();
+      const delays = [];
+      let scheduled = false;
+      URL.createObjectURL = blob => {
+        const url = create(blob);
+        active.add(url);
+        scheduled = true;
+        return url;
+      };
+      URL.revokeObjectURL = url => {
+        active.delete(url);
+        sessionStorage.setItem('dot-test-active',String(active.size));
+        revoke(url);
+      };
+      window.setTimeout = (fn,ms,...args) => {
+        if (scheduled) { delays.push(ms); scheduled = false; }
+        return schedule(fn,ms,...args);
+      };
+      window.downloadProbe = async () => ({
+        delays, readable:await Promise.all([...active].map(async url => (await fetch(url)).ok)),
+      });
+    });
+    const fileDownload = first.waitForEvent('download');
+    await button(first,'handoff').click();
+    const bundle = JSON.parse(await readFile(await (await fileDownload).path(),'utf8'));
+    assert.deepEqual(bundle.snapshot,original);
+    // Simulate elapsed monotonic time, not device clock skew. No file should be emitted.
+    const downloads = [];
+    const recordDownload = file => downloads.push(file);
+    first.on('download', recordDownload);
+    await first.evaluate(() => {
+      const advanced = performance.now() + 8 * 86400000;
+      Object.defineProperty(performance,'now',{value:() => advanced,configurable:true});
+      try { document.querySelector('[data-action=handoff]').click(); }
+      finally { delete performance.now; }
+    });
+    await first.locator('[data-handoff-info][role=status]').filter({hasText:'原基线已过期'}).waitFor();
+    first.off('download',recordDownload);
+    assert.equal(downloads.length,0);
+    assert.equal(bundle.manifest.tasks,original.prep.tasks.length);
+    assert.equal(bundle.proposalTemplate.snapshotId,original.revision.snapshotId);
     const task = original.prep.tasks.find(item => original.prep.currentTaskIds.includes(item.id));
     assert.ok(task);
     assert.match(await first.locator(`[data-task-id="${task.id}"]:visible`).first().innerText(),new RegExp(task.title.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
     const capture = first.waitForEvent('download');
     await button(first,'download').click();
     assert.deepEqual(JSON.parse(await readFile(await (await capture).path(),'utf8')),original);
+    assert.deepEqual(await first.evaluate(() => window.downloadProbe()),{delays:[30000,30000],readable:[true,true]});
     await first.evaluate(() => Object.defineProperty(navigator, 'clipboard',{ configurable:true,
       value:{writeText:async text => { sessionStorage.setItem('synthetic-copy',text); }} }));
     await button(first,'copy').click();
@@ -121,16 +183,22 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     assert.match(await first.locator('[data-dot-binding]').innerText(), new RegExp(original.revision.snapshotId));
     assert.deepEqual(await json(first), original);
     assert.ok(await button(first,'refresh').isEnabled());
+    assert.ok(await button(first,'preview-proposal').isVisible());
     await first.unroute('**/rest/v1/rpc/desk_dot_read');
 
     await button(first,'refresh').click();
     await ready(first);
     assert.equal((await json(first)).revision.snapshotId,null);
+    assert.match(await first.locator('[data-handoff-info]').innerText(),/查看原规划快照/);
+    assert.ok(await button(first,'handoff').isHidden());
     await button(first,'view-original').click();
+    assert.ok(await button(first,'handoff').isVisible());
     assert.deepEqual(await json(first),original);
     await button(first,'view-original').click();
     await first.reload();
     await ready(first);
+    assert.equal(await first.evaluate(() => sessionStorage.getItem('dot-test-active')),'0');
+    assert.ok(await button(first,'handoff').isHidden());
     assert.match(await first.locator('[data-dot-binding]').innerText(),new RegExp(original.revision.snapshotId));
     assert.equal((await json(first)).revision.snapshotId,null);
 
@@ -172,10 +240,17 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await login(second,'a@example.test',dotRoute,false);
     await ready(second);
 
-    const proposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:original.revision.snapshotId,
-      termId:original.termId,targetWeek:original.targetWeek,summary:'合成跨设备审核',
+    const proposal = {...bundle.proposalTemplate,summary:'合成跨设备审核',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'合成审核后标题'},reason:'合成练习'}]};
     const input = first.locator('[data-proposal-input]');
+    const wrongFile = JSON.stringify(bundle);
+    await first.locator('[data-proposal-file]').setInputFiles({name:'plan.json',mimeType:'application/json',
+      buffer:Buffer.from(wrongFile)});
+    await first.waitForFunction(expected => document.querySelector('[data-proposal-input]')?.value === expected,wrongFile);
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'这是规划包'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
+    first.once('dialog', dialog => dialog.accept());
     await button(first,'proposal-template').click();
     const template = JSON.parse(await input.inputValue());
     assert.equal(template.schemaVersion,1);
@@ -210,6 +285,23 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
       await mkdir(artifactDir,{recursive:true});
       await second.locator('[data-proposal-detail]').screenshot({path:join(artifactDir,'dot-pending-review.png')});
     }
+    const review = second.locator('[data-proposal-detail]');
+    assert.match(await review.innerText(), /新标题 · 合成审核后标题/);
+    assert.match(await review.innerText(), /原规划快照的负荷/);
+    assert.match(await review.innerText(), /读取详情时校内已记 [0-9]+ 分钟/);
+    // Reopening a pending proposal from an older response must remove stale approval controls.
+    await second.route('**/rest/v1/rpc/desk_dot_proposal', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      delete json.preview.items[0].before;
+      await route.fulfill({response,json});
+    },{times:1});
+    await button(second,'open-proposal').click();
+    await review.filter({hasText:'预览数据不完整'}).waitFor();
+    assert.equal(await button(second,'apply-proposal').count(),0);
+    await button(second,'reject-proposal').waitFor();
+    await button(second,'open-proposal').click();
+    await button(second,'apply-proposal').waitFor();
     const sent = [];
     second.on('request',req => {
       if(req.url().endsWith('/desk_dot_command')) sent.push(req.postDataJSON().operation_id);
@@ -255,33 +347,64 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     await ready(first);
     const freshOriginal = await json(first);
     assert.ok(freshOriginal.revision.snapshotId && freshOriginal.revision.snapshotId !== original.revision.snapshotId);
-    // Probe BR-1 (P1-2): same-tab bound preview/save with URL in notes must normalize redaction consistently
-    // without false diff mismatch, while keeping rendered preview/detail redacted.
+    // Preview an explicit merge into a new task without changing the user's data.
+    const destination = crypto.randomUUID();
+    const sourceTask = freshOriginal.prep.tasks.find(t => t.id === 'rolling-backlog');
+    assert.ok(sourceTask && !sourceTask.done && sourceTask.disposition === 'active');
+    assert.ok(!freshOriginal.prep.tasks.some(t => t.mergedInto === sourceTask.id));
+    await input.fill(JSON.stringify({...bundle.proposalTemplate, snapshotId:freshOriginal.revision.snapshotId,
+      proposalId:crypto.randomUUID(),summary:'合成合并',operations:[
+        {action:'create',taskId:destination,week:freshOriginal.targetWeek,courseId:sourceTask.courseId,title:'目标练习',reason:'新建'},
+        {action:'merge',taskId:sourceTask.id,targetTaskId:destination,reason:'归并'},
+      ]}));
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'并入 目标练习 · '+destination}).waitFor();
+    // Redacted fields can be inspected, but not saved.
     const urlProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成含链接备注提案',
       operations:[{action:'edit',taskId:'rolling-target',fields:{notes:'复习讲义见 https://example.test/calc-notes-ch3'},reason:'附参考链接 https://example.test/ref'}]};
     await input.fill(JSON.stringify(urlProposal));
     await button(first,'preview-proposal').click();
-    await button(first,'save-proposal').waitFor({state:'visible'});
+    await first.locator('[data-proposal-preview]').filter({hasText:'此案不可保存'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
     assert.doesNotMatch(await first.locator('[data-delivery-state]').innerText(), /原快照模拟与云端业务差异不一致/);
     const urlPreviewHtml = await first.locator('[data-proposal-preview]').innerHTML();
     assert.match(urlPreviewHtml, /\[链接或凭据已省略\]/);
     assert.doesNotMatch(urlPreviewHtml, /example\.test\/calc-notes-ch3|example\.test\/ref/);
-    await button(first,'save-proposal').click();
-    await first.locator('[data-proposal-detail]').filter({hasText:'合成含链接备注提案'}).waitFor();
-    await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
-    assert.doesNotMatch(await first.locator('[data-proposal-detail]').innerHTML(), /example\.test\/calc-notes-ch3|example\.test\/ref/);
-
+    await input.fill(JSON.stringify({...urlProposal,proposalId:crypto.randomUUID(),
+      operations:[{action:'archive',taskId:sourceTask.id,reason:'https://example.test/reason'}]}));
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'此案不可保存'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
     const rejectProposal = {schemaVersion:1, proposalId:crypto.randomUUID(), snapshotId:freshOriginal.revision.snapshotId,
       termId:freshOriginal.termId,targetWeek:freshOriginal.targetWeek,summary:'合成拒绝与复读恢复',
       operations:[{action:'edit',taskId:'rolling-target',fields:{title:'不应生效的标题'},reason:'合成拒绝测试'}]};
     await input.fill(JSON.stringify(rejectProposal));
+    await first.route('**/rest/v1/rpc/desk_dot_preview', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.preview.items[0].after = [null];
+      await route.fulfill({response,json});
+    },{times:1});
+    await button(first,'preview-proposal').click();
+    await first.locator('[data-proposal-preview]').filter({hasText:'预览数据不完整'}).waitFor();
+    assert.equal(await button(first,'save-proposal').count(),0);
     await button(first,'preview-proposal').click();
     await button(first,'save-proposal').click();
     await first.locator('[data-proposal-detail]').filter({hasText:'合成拒绝与复读恢复'}).waitFor();
     await first.locator('[data-delivery-state]').filter({hasText:'已核对云端回执'}).waitFor();
     await button(second,'list-proposals').click();
+    // Emulate detail from a pre-migration pending row. SQL upgrade is covered separately.
+    await second.route('**/rest/v1/rpc/desk_dot_proposal',async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.preview.items[0].after[0].title = '[链接或凭据已省略]';
+      await route.fulfill({response,json});
+    },{times:1});
     await second.getByRole('button',{name:'待审核 · 合成拒绝与复读恢复',exact:true}).click();
+    await review.filter({hasText:'无法核对原文'}).waitFor();
+    assert.equal(await button(second,'apply-proposal').count(),0);
+    assert.doesNotMatch(await review.innerHTML(), /example\.test/);
     await button(second,'reject-proposal').waitFor();
     await second.getByLabel('拒绝理由').fill('合成拒绝理由');
     await second.route('**/rest/v1/rpc/desk_dot_proposal', route => route.fulfill({status:503,json:{message:'synthetic readback outage'}}), {times:1});
@@ -353,6 +476,12 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
         await page.getByLabel('主题偏好').selectOption(theme);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
           `Horizontal overflow at ${name} (${viewport.width}px) in ${theme} theme`);
+        if (viewport.width === 320) {
+          const budget = page.getByRole('region',{name:'每周学习预算'});
+          assert.ok(await budget.evaluate(el => el.scrollWidth > el.clientWidth));
+          const date = budget.locator('tbody td').first();
+          assert.ok(await date.evaluate(el => el.clientWidth >= 110), 'Week dates should not wrap digit by digit');
+        }
         if (artifactDir && (theme !== 'system' || name === 'mobile-320')) {
           await page.screenshot({path:join(artifactDir,`dot-${name}-${theme}.jpg`),fullPage:true,quality:80});
         }
@@ -401,6 +530,7 @@ export async function testDotBrowser({ browser, devices, base, login, database, 
     }, {times:1});
     await button(first,'list-proposals').click();
     await busyListHit;
+    assert.equal(await first.locator('[data-delivery-state]').evaluate(el => !!el.closest('[aria-busy=true]')),false);
     await fileInput.setInputFiles({name:'during-busy.json',mimeType:'application/json',buffer:Buffer.from('{"ignored":true}')});
     await first.locator('[data-delivery-state]').filter({hasText:'当前操作尚未完成'}).waitFor();
     assert.equal(await fileInput.evaluate(el => el.value), '');

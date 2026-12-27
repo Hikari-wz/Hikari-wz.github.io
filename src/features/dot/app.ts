@@ -1,6 +1,8 @@
+import { planningFile } from './handoff.ts';
 import { proposalPanel } from './proposal-panel.ts';
 import { cloudEnabled, client, owner } from '../desk/client.ts';
 import { DotBindingLimitError, openCloudRepository, type VerifiedRead } from '../desk/repository.ts';
+import { LegacyFenceError } from '../desk/migration.ts';
 import { prepareDesk } from '../desk/ui.ts';
 import { validDay, monday } from '../study/time.ts';
 import { dotJson, dotSnapshot, snapshotText, type Binding, type DotSnapshot, type Observation } from './snapshot.ts';
@@ -59,6 +61,8 @@ async function mount(root: HTMLElement) {
   const retry = root.querySelector<HTMLButtonElement>('[data-action=retry]')!;
   const exports = root.querySelector<HTMLElement>('[data-dot-export]')!;
   const textarea = root.querySelector<HTMLTextAreaElement>('[data-dot-json]')!;
+  const handoff = root.querySelector<HTMLButtonElement>('[data-action=handoff]')!;
+  const info = root.querySelector<HTMLElement>('[data-handoff-info]')!;
   const urls = new Set<string>();
   let account = '';
   let ended = false;
@@ -69,6 +73,7 @@ async function mount(root: HTMLElement) {
   let bound: DotSnapshot | null = null;
   let current: DotSnapshot | null = null;
   let panel: ReturnType<typeof proposalPanel> | undefined;
+  let lastWritesEnabled: boolean | undefined;
   let failedBinding = false;
   let showOriginal = false;
   let termOptions: { id: string; name: string }[] = [];
@@ -96,7 +101,7 @@ async function mount(root: HTMLElement) {
     link.href = url;
     link.download = name + '.json';
     link.click();
-    window.setTimeout(() => { URL.revokeObjectURL(url); urls.delete(url); }, 1000);
+    window.setTimeout(() => { if (urls.delete(url)) URL.revokeObjectURL(url); }, 30_000);
   }
   function showBinding() {
     bindingHost.replaceChildren();
@@ -120,8 +125,27 @@ async function mount(root: HTMLElement) {
     } else if (failedBinding) bindingHost.append(element('p', '无法验证原规划基线。请使用原始文件核对，或显式开始新规划。'));
     bindButton.textContent = binding || failedBinding ? '开始新规划' : '开始规划';
   }
+  const copy = root.querySelector<HTMLButtonElement>('[data-action=copy]')!;
+  const saveJson = root.querySelector<HTMLButtonElement>('[data-action=download]')!;
+  let serverOffset = 0;
+  function updateHandoff() {
+    const source = showOriginal ? bound : current;
+    handoff.hidden = !source || source !== bound || current?.sync.state !== 'verified';
+    const matches = source && (source.termId ?? '') === terms.value && source.targetWeek === target.value;
+    handoff.disabled = copy.disabled = saveJson.disabled = busy || !matches;
+    textarea.disabled = !matches;
+    if (!source) info.textContent = '';
+    else if (!matches) info.textContent = '所选学期或目标周与快照不同。请刷新、开始新规划或恢复原选择后导出。';
+    else if (!handoff.hidden) info.textContent = '原基线 · ' + source.targetWeek + ' · ' + source.prep.tasks.length +
+      ' 项任务 · ' + source.academic.schedule.length + ' 项日程。规划包包含完整快照和提案模板，备注可能含私人信息。';
+    else if (bound && current?.sync.state === 'verified') info.textContent = '当前显示最新快照。如需下载原规划包，请先点击「查看原规划快照」。';
+    else info.textContent = '';
+  }
+  form.addEventListener('input', updateHandoff);
+  form.addEventListener('change', updateHandoff);
   function showExports() {
     const source = showOriginal ? bound : current;
+    updateHandoff();
     textarea.value = source ? dotJson(source) : '';
     exports.hidden = !source;
     if (source) textarea.parentElement!.firstChild!.textContent = source.revision.snapshotId ? '原规划基线 JSON' : '当前快照 JSON';
@@ -159,7 +183,7 @@ async function mount(root: HTMLElement) {
     }
     const studyRows = study.weeks.map(week => [week.week, week.phase, week.available, week.reserve, week.allocatable,
       week.targets?.join(' / ') ?? null, week.actual.join(' / '), week.remainingAvailable, week.schoolRemaining]);
-    host.append(element('h3', '学习投入与预算'), element('p', '时间以分钟计。三轨顺序为校内、自主、项目。'),
+    host.append(element('h3', '学习投入与预算'), element('p', '时间以分钟计。三轨顺序为校内、自主、项目。宽表可左右滚动。'),
       table(['周次','学习阶段','可用','预留','可分配','三轨目标','三轨实际','剩余可用','校内剩余'], studyRows, '每周学习预算'));
     host.append(details('课程投入与权重', table(['周次','课程','实际分钟','实际占比','目标权重','投入差（分钟）'],
       study.weeks.flatMap(week => week.subjects.filter(item => names.has(item.subjectId) || item.minutes > 0)
@@ -293,6 +317,7 @@ async function mount(root: HTMLElement) {
     }
     if (start && (binding || failedBinding) && !window.confirm('开始新规划并替换此标签页的绑定？已下载的旧快照仍引用原 ID。')) return;
     busy = true;
+    updateHandoff();
     panel?.access(undefined);
     refreshButton.disabled = bindButton.disabled = retry.disabled = true;
     status.textContent = '正在核对云端数据…';
@@ -302,6 +327,7 @@ async function mount(root: HTMLElement) {
       if (!await active()) return;
       const sameScope = current && (!terms.value || current.termId === terms.value);
       const observation = read.state === 'verified' ? read.observation as Observation : null;
+      if (observation) serverOffset = Date.parse(observation.serverNow) - performance.now();
       showOriginal = false;
       const generated = dotSnapshot(read, terms.value || null, target.value || null);
       current = generated ?? (sameScope && current ? {
@@ -335,10 +361,13 @@ async function mount(root: HTMLElement) {
       if (read.state === 'oversize' && read.history) addHistory(host, read.history.termId, read.history.upper);
       showBinding();
       showExports();
-      panel?.access(observation?.dotWritesEnabled);
+      lastWritesEnabled = observation?.dotWritesEnabled;
+      panel?.access(lastWritesEnabled);
     } catch (error) {
       if (ended) return;
       if (error instanceof DotBindingLimitError) {
+        if (!await active()) return;
+        panel?.access(current?.sync.state === 'verified' ? lastWritesEnabled : undefined);
         status.textContent = '已达到 50 条有效规划基线上限。请使用已有基线，或等一条基线到期后再开始新规划。仍可刷新快照。';
         return;
       }
@@ -349,20 +378,36 @@ async function mount(root: HTMLElement) {
       showExports();
     } finally {
       busy = false;
+      updateHandoff();
       refreshButton.disabled = retry.disabled = false;
       bindButton.disabled = current?.sync.state !== 'verified' || !current.termId;
       host.removeAttribute('aria-busy');
     }
   }
+  handoff.onclick = () => {
+    updateHandoff();
+    if (ended || busy || handoff.hidden || handoff.disabled || !bound || !binding) return;
+    if (Date.parse(binding.expiresAt) <= serverOffset + performance.now()) {
+      info.textContent = '按上次云端时间估算，原基线已过期。请刷新核对后开始新规划。';
+      return;
+    }
+    const json = planningFile(bound);
+    download('dot-plan-' + bound.targetWeek + '-' + binding.snapshotId.slice(0,8), json);
+    info.textContent = '已生成 ' + new Blob([json]).size.toLocaleString() + ' 字节的原基线规划包。分享前请核对私人信息。';
+  };
   form.onsubmit = event => { event.preventDefault(); void refresh(); };
   bindButton.onclick = () => void refresh(true);
   retry.onclick = () => void refresh();
-  root.querySelector<HTMLButtonElement>('[data-action=copy]')!.onclick = async () => {
+  copy.onclick = async () => {
+    updateHandoff();
+    if (copy.disabled) return;
     if (!textarea.value || ended) return;
     try { await navigator.clipboard.writeText(textarea.value); if (!ended) status.textContent = '已复制快照 JSON。'; }
     catch { if (!ended) { textarea.focus(); textarea.select(); status.textContent = '无法访问剪贴板，已选中文本，可手动复制。'; } }
   };
-  root.querySelector<HTMLButtonElement>('[data-action=download]')!.onclick = () => {
+  saveJson.onclick = () => {
+    updateHandoff();
+    if (saveJson.disabled) return;
     if (textarea.value && !ended) download('dot-workspace', textarea.value);
   };
   try {
@@ -375,7 +420,7 @@ async function mount(root: HTMLElement) {
     window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
     window.addEventListener('online', () => { if (!ended && !busy) void refresh(); });
     repository = await openCloudRepository();
-    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding ?? undefined, () => boundObservation, () => refresh());
+    panel = proposalPanel(root, repository.dot, () => failedBinding ? false : binding ?? undefined, () => boundObservation, () => refresh(), () => current);
     let id: string | null = null;
     try { id = sessionStorage.getItem(storageKey()); } catch { /* Snapshot binding remains in memory. */ }
     if (id) {
@@ -386,7 +431,10 @@ async function mount(root: HTMLElement) {
       if (!error && !binding) saveBinding();
     }
     await refresh();
-  } catch {
-    if (!ended) { status.textContent = '无法打开学习快照。请检查登录与网络。'; retry.hidden = !repository; }
+  } catch (error) {
+    if (!ended) {
+      status.textContent = error instanceof LegacyFenceError ? error.message : '无法打开学习快照。请检查登录与网络。';
+      retry.hidden = !repository;
+    }
   }
 }

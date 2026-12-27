@@ -5,6 +5,7 @@ import { academic, plan, record } from './fixtures/academic.mjs';
 import { calculateBudget } from '../src/features/study/planning.ts';
 import {
   DOT_PROPOSAL_MAX_BYTES,
+  needsPrivateReview,
   parseStrictProposalJson,
   simulateDotProposal,
   validateProposalEnvelope,
@@ -925,8 +926,9 @@ test('Sunday 21:00 -> Monday 08:00 cross-week approval, 3/5 early rollover histo
   }
 });
 
-test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3 historical duplicate position apply/undo, PG-4b UUID normalization, P1-2 redaction vs raw DB, and P3-2 risks parity', async () => {
-  const fixture = await deskDatabase();
+test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3 historical duplicate position apply/undo, PG-4b UUID normalization, P1-2 legacy pending and private text guard, and P3-2 risks parity', async () => {
+  const migration = '20261212010000_dot_review_guard.sql';
+  const fixture = await deskDatabase(migration);
   try {
     const { sundayAt, mondayMorning, currentWeek, targetWeek } = computeFutureFixtureWeeks();
     const { data, term } = academic();
@@ -1063,6 +1065,10 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
     assert.equal(materialize(await fixture.snapshot(userA)).prepTasks.find(t => t.id === 'c1-other').title, '同组无冲突兄弟任务');
 
     // PG-4b + legacy uppercase UUID + non-UUID mixed-case + P3-2 SQL-vs-TS risks parity + P1-2 raw DB URL preservation
+    const originalRows = await fixture.snapshot(userA);
+    const withMinutes = materialize(originalRows);
+    withMinutes.sessions.push(record('today','school-0',20,targetWeek),record('future','school-0',45,shiftDay(targetWeek,1)));
+    await fixture.commit(userA,randomUUID(),diff(originalRows,withMinutes));
     const freshObs = await readDot(true);
     const upperNewId = randomUUID().toUpperCase();
     const lowerNewId = upperNewId.toLowerCase();
@@ -1093,28 +1099,61 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
     assert.deepEqual(pg4Preview.preview.risks, tsSimPg4.preview.risks);
     assert.equal(pg4Preview.preview.risks.some(r => r.includes('课程 school-2')), false);
 
-    // P1-2: preview returns redacted notes, while save + apply stores raw unredacted URL in desk_entities!
+    // Before upgrade, the server accepted hidden writes into pending proposals.
     const createdPreviewEffect = pg4Preview.effects.tasks.find(t => t.id === lowerNewId);
     assert.ok(createdPreviewEffect);
     assert.equal(createdPreviewEffect.after.notes, '复习讲义见 [链接或凭据已省略] 含原链接');
 
     await cmdRpc(randomUUID(), { type: 'save', proposalJson: pg4Raw, expectedEffects: pg4Preview.effects });
-    const pg4Applied = await cmdRpc(randomUUID(), { type: 'apply', proposalId: pg4Pid, expectedVersion: 1 });
+    const pg4Detail = await detailRpc(pg4Pid);
+    assert.equal(needsPrivateReview(pg4Detail.request, pg4Detail.preview), true);
+    assert.equal(pg4Detail.effects.tasks.find(t => t.id === lowerNewId).after.notes, '复习讲义见 [链接或凭据已省略] 含原链接');
+    assert.equal(pg4Detail.liveRecordedSchoolMinutes[targetWeek],20);
+    const beforeGuard = await fixture.snapshot(userA);
+    await fixture.db.exec(await (await import('node:fs/promises')).readFile('supabase/migrations/'+migration,'utf8'));
+    // Exercise the intermediate deployment too: the first trigger protected
+    // titles and notes but did not guard reasons on pre-existing pending rows.
+    const archive = {action:'archive',taskId:'merge-src',reason:urlNotes};
+    const legacyReason = {...JSON.parse(pg4Raw), proposalId:randomUUID(), operations:[archive]};
+    await cmdRpc(randomUUID(),{type:'save',proposalJson:JSON.stringify(legacyReason)});
+    const legacyDetail = await detailRpc(legacyReason.proposalId);
+    assert.equal(needsPrivateReview(legacyDetail.request,legacyDetail.preview),true);
+    await fixture.db.exec(await (await import('node:fs/promises')).readFile(
+      'supabase/migrations/20261212020000_dot_review_reasons.sql','utf8'));
+    const blocked = {code:'22023',detail:'DOT_PRIVATE_REVIEW_REQUIRED'};
+    await assert.rejects(cmdRpc(randomUUID(), {type:'apply',proposalId:legacyReason.proposalId,expectedVersion:1}),blocked);
+    assert.equal((await detailRpc(legacyReason.proposalId)).status,'pending');
+    await cmdRpc(randomUUID(),{type:'reject',proposalId:legacyReason.proposalId,expectedVersion:1,reason:'重新规划'});
+    await assert.rejects(cmdRpc(randomUUID(), {type:'save',proposalJson:JSON.stringify({
+      ...legacyReason, proposalId:randomUUID(), summary:urlNotes, operations:[{...archive,reason:'归档'}],
+    })}),blocked);
+    await assert.rejects(cmdRpc(randomUUID(), {type:'apply',proposalId:pg4Pid,expectedVersion:1}),blocked);
+    assert.deepEqual(await fixture.snapshot(userA),beforeGuard);
+    assert.equal((await detailRpc(pg4Pid)).status,'pending');
+    await cmdRpc(randomUUID(),{type:'reject',proposalId:pg4Pid,expectedVersion:1,reason:'无法核对'});
+    for (const op of [archive, {...archive,reason:'[链接或凭据已省略]'},
+      {action:'merge',taskId:'merge-src',targetTaskId:'Task-Mixed-Case',reason:urlNotes},
+      {...JSON.parse(pg4Raw).operations[2],reason:urlNotes},
+      JSON.parse(pg4Raw).operations[0], JSON.parse(pg4Raw).operations[3],
+      {action:'edit',taskId:'Task-Mixed-Case',fields:{title:'[链接或凭据已省略]'},reason:'占位符'}]) {
+      const proposalJson = JSON.stringify({...JSON.parse(pg4Raw),proposalId:randomUUID(),operations:[op]});
+      await assert.rejects(cmdRpc(randomUUID(),{type:'save',proposalJson}),blocked);
+    }
+    const safe = JSON.parse(pg4Raw.replaceAll(urlNotes,'可见备注'));
+    safe.proposalId = randomUUID();
+    await cmdRpc(randomUUID(),{type:'save',proposalJson:JSON.stringify(safe)});
+    const pg4Applied = await cmdRpc(randomUUID(), {type:'apply',proposalId:safe.proposalId,expectedVersion:1});
     assert.equal(pg4Applied.status, 'applied');
-
     const postApplyTasks = materialize(await fixture.snapshot(userA)).prepTasks;
-    assert.equal(postApplyTasks.find(t => t.id === lowerNewId).notes, urlNotes);
+    assert.equal(postApplyTasks.find(t => t.id === lowerNewId).notes, '可见备注');
     assert.equal(postApplyTasks.find(t => t.id === 'merge-src').mergedInto, lowerNewId);
     assert.equal(postApplyTasks.find(t => t.id === legacyUpperUuid).title, '既有大写UUID已编辑');
-    assert.equal(postApplyTasks.find(t => t.id === 'Task-Mixed-Case').notes, urlNotes);
-    // Proposal detail readback remains redacted!
-    const pg4Detail = await detailRpc(pg4Pid);
-    assert.equal(pg4Detail.effects.tasks.find(t => t.id === lowerNewId).after.notes, '复习讲义见 [链接或凭据已省略] 含原链接');
+    assert.equal(postApplyTasks.find(t => t.id === 'Task-Mixed-Case').notes, '可见备注');
 
     // Undo PG-4b cleanly restores legacyUpperUuid, Task-Mixed-Case, merge-src, and voids lowerNewId.
-    const pg4UndoPrev = await undoPreviewRpc(pg4Pid);
+    const pg4UndoPrev = await undoPreviewRpc(safe.proposalId);
     assert.equal(pg4UndoPrev.canUndo, true);
-    const pg4Undone = await cmdRpc(randomUUID(), { type: 'undo', proposalId: pg4Pid, expectedVersion: 2, reason: 'PG-4b安全撤销' });
+    const pg4Undone = await cmdRpc(randomUUID(), { type: 'undo', proposalId: safe.proposalId, expectedVersion: 2, reason: 'PG-4b安全撤销' });
     assert.equal(pg4Undone.status, 'undone');
     const postUndoTasks = materialize(await fixture.snapshot(userA)).prepTasks;
     assert.equal(postUndoTasks.find(t => t.id === lowerNewId).disposition, 'voided');
@@ -1122,5 +1161,35 @@ test('Phase 3 review regressions: PG-1 preview snapshotWeek/crossWeek, PG-2/PG-3
     assert.equal(postUndoTasks.find(t => t.id === 'merge-src').disposition, 'active');
   } finally {
     await fixture.db.close();
+  }
+});
+
+test('review requires a matching visible summary, ordered actions, reasons and written fields', () => {
+  const hidden = '[链接或凭据已省略]';
+  const check = (op, item = {}, summary = '摘要') => needsPrivateReview(
+    {summary,operations:[{reason:'原因',...op}]},
+    {summary,items:[{index:0,action:op.action,reason:'原因',before:[{}],after:[{}],...item}]},
+  );
+  const estimate = {action:'edit',fields:{estimateMinutes:20}};
+  assert.equal(check(estimate,{before:[{notes:hidden}],after:[{notes:hidden}]}),false);
+  assert.equal(check(estimate,{index:1}),true);
+  assert.equal(check(estimate,{action:'create'}),true);
+  assert.equal(check(estimate,{},hidden),true);
+  assert.equal(check(estimate,{reason:'不同'}),true);
+  assert.equal(check(estimate,{reason:hidden}),true);
+  for (const key of ['notes','title']) {
+    const fields = {[key]:hidden};
+    assert.equal(check({action:'edit',fields:{[key]:'新值'}},{before:[fields],after:[{[key]:'新值'}]}),true);
+    assert.equal(check({action:'edit',fields},{after:[fields]}),true);
+    const task = {title:'标题',notes:'备注'};
+    const obscured = {...task,...fields};
+    assert.equal(check({action:'create',...obscured},{before:[],after:[obscured]}),true);
+    assert.equal(check({action:'create',...task},{before:[],after:[task]}),false);
+  }
+  assert.equal(check({action:'create',title:'标题'},{before:[],after:[{title:'标题',notes:''}]}),false);
+  for (const action of ['archive','merge']) {
+    assert.equal(check({action,reason:hidden},{reason:hidden,after:[{reason:hidden}]}),true);
+    assert.equal(check({action},{after:[{reason:hidden}]}),true);
+    assert.equal(check({action},{after:[{reason:'原因'}]}),false);
   }
 });
