@@ -58,6 +58,14 @@ try {
   await page.keyboard.press('Enter');
   assert.equal(await page.locator(':focus').getAttribute('id'), 'main');
 
+  const brand = page.locator('.header .brand');
+  assert.equal(await brand.getAttribute('href'), '/');
+  assert.equal(await brand.getAttribute('aria-label'), 'Hikari’s Space');
+  assert.equal(await brand.locator('svg').isVisible(), true);
+  assert.equal(await page.locator('.header a[href="/lab/"]').count(), 0);
+  assert.deepEqual(await page.locator('#spaces .space-card').evaluateAll(cards => cards.map(a => a.pathname)),
+    ['/learn/', '/journal/category/travel/', '/journal/category/life/']);
+
   const menu = page.locator('.mobile-menu summary');
   const mobileNav = page.getByRole('navigation', { name: '移动导航' });
   await menu.focus();

@@ -12,21 +12,18 @@
 .print figcaption i { margin-inline: .35rem; color: var(--accent); font-style: normal; }
 .print figcaption a { display: inline-flex; gap: .35rem; align-items: center; font: italic .87rem var(--serif); }
 .home-section { padding-top: 2.05rem; }
-.space-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 1rem; }
+.space-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1rem; }
 .space-card { border-radius: var(--radius); padding: 1.15rem 1.3rem 1.25rem; background: var(--wash); border: 1px solid color-mix(in srgb, var(--tone) 16%, var(--paper)); transition: transform .18s ease, border-color .18s ease; }
 .space-card:hover { transform: translateY(-3px); border-color: var(--tone); }
 .sage { --wash: #edf1e9; --tone: #4c6750; }
 .blue { --wash: #eaf0f2; --tone: #426b7e; }
-.ochre { --wash: #f5eee2; --tone: #866335; }
 .rose { --wash: #f4eae6; --tone: #995e4a; }
 :root[data-theme="dark"] .sage { --wash: #29332c; --tone: #b2cbac; }
 :root[data-theme="dark"] .blue { --wash: #263439; --tone: #acd0de; }
-:root[data-theme="dark"] .ochre { --wash: #393227; --tone: #dfc293; }
 :root[data-theme="dark"] .rose { --wash: #392d29; --tone: #e1b6a3; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .sage { --wash: #29332c; --tone: #b2cbac; }
   :root:not([data-theme="light"]) .blue { --wash: #263439; --tone: #acd0de; }
-  :root:not([data-theme="light"]) .ochre { --wash: #393227; --tone: #dfc293; }
   :root:not([data-theme="light"]) .rose { --wash: #392d29; --tone: #e1b6a3; }
 }
 .space-top { display: flex; align-items: flex-start; justify-content: space-between; color: var(--tone); }
@@ -42,7 +39,11 @@
   .hero-copy h1 { font-size: clamp(3rem, 11vw, 4.5rem); }
   .intro-line { margin-block: 1rem 1.25rem; }
   .print { width: min(100%, 34rem); }
-  .space-card p { text-wrap: balance; }
-  .space-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
-@media (max-width: 350px) { .space-card { padding: .85rem; } .space-card h3 { flex-wrap: wrap; gap: .3rem; } }
+@media (max-width: 600px) {
+  .space-grid { grid-template-columns: 1fr; }
+  .space-card { position: relative; padding: .85rem 2.5rem .85rem 4.5rem; }
+  .space-top { position: absolute; inset: 0 1rem; align-items: center; }
+  .space-card h3 { margin: 0; font-size: 1.2rem; flex-wrap: wrap; }
+  .space-card p { margin: .1rem 0 0; }
+}
